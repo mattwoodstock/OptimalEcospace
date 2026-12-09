@@ -1726,8 +1726,10 @@ ls_find_guid_dirs <- function(guids, bases, depth = 6, budget_sec = 30) {
 # A GUID folder counts as Ecospace's cache when it sits in a folder called Spatial or anywhere under
 # a folder whose name contains "cache"; nothing else is ever deleted
 ls_is_cache_dir <- function(d) {
-  parts <- tolower(strsplit(gsub("\\\\", "/", dirname(d)), "/")[[1]])
-  basename(tolower(dirname(d))) == "spatial" | any(grepl("cache", parts, fixed = TRUE))
+  vapply(d, function(x) {
+    parts <- tolower(strsplit(gsub("\\\\", "/", dirname(x)), "/")[[1]])
+    basename(tolower(dirname(x))) == "spatial" || any(grepl("cache", parts, fixed = TRUE))
+  }, logical(1), USE.NAMES = FALSE)
 }
 
 # Cache folders (parents of the GUID folders) known on this computer: the usual places plus any
