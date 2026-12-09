@@ -51,7 +51,11 @@ for (reg in list.dirs(file.path(repo_root, "Inputs"), full.names = FALSE, recurs
   pdir <- ls_pristine_dir(inputs_dir, "auto")
   if (!is.null(pdir)) maps <- c(maps, file.path(pdir, c(basename(info$layers$file), defaults$layers$basemap_file,
                                                         defaults$install$exclusions_file,
-                                                        defaults$layers$baseline_fill_map)))
+                                                        defaults$layers$baseline_fill_map,
+                                                        defaults$layers$baseline_zone_map)))
+  # Supplementary structure cover, one map per halo radius
+  if (!is.null(pdir)) maps <- c(maps, list.files(pdir, paste0("^", sub("\\.asc$", "", defaults$layers$baseline_zone_map), ".*\\.asc$"),
+                                                 full.names = TRUE))
   maps <- maps[file.exists(maps)]
   files <- c(files, model_rel, rel(info$stconfig), rel(info$cmd_template), vapply(maps, rel, ""))
 }
@@ -72,28 +76,6 @@ sha <- Sys.getenv("GITHUB_SHA")
 if (!nzchar(sha)) sha <- tryCatch(system2("git", c("rev-parse", "HEAD"), stdout = TRUE), error = function(e) "unknown")
 writeLines(sprintf("%s (built %s)", substr(sha[1], 1, 7), format(Sys.time(), "%Y-%m-%d %H:%M UTC", tz = "UTC")),
            file.path(stage, "R/LiveSolver/VERSION"))
-
-# Machine-neutral copies of the spatial configuration and command template: no folder of the
-# computer the package was built on. The solver points them at the user's own folders before every run.
-for (f in files[grepl("STConfig\\.xml$", files, ignore.case = TRUE)]) {
-  p <- file.path(stage, f)
-  doc <- xml2::read_xml(p)
-  for (src in xml2::xml_find_all(doc, "//Source")) { xml2::xml_text(src) <- "."; xml2::xml_attr(src, "IsRelative") <- "True" }
-  for (fn in xml2::xml_find_all(doc, "//Configuration/File")) xml2::xml_text(fn) <- basename(gsub("\\\\", "/", xml2::xml_text(fn)))
-  xml2::write_xml(doc, p)
-}
-for (f in files[grepl("\\.txt$", files) & grepl("^Inputs/", files)]) {
-  p <- file.path(stage, f)
-  lines <- readLines(p, warn = FALSE)
-  if (!any(grepl("<EWE_MODEL_FILE>", lines, fixed = TRUE))) next
-  reg <- basename(dirname(f))
-  model <- basename(gsub("\\\\", "/", trimws(strsplit(grep("^\\s*<EWE_MODEL_FILE>\\s*,", lines, value = TRUE)[1], ",")[[1]][2])))
-  stc <- basename(files[grepl("STConfig\\.xml$", files, ignore.case = TRUE) & dirname(files) == dirname(f)][1])
-  lines <- ls_set_tag(lines, "<EWE_MODEL_FILE>", paste("Model", reg, model, sep = "\\"))
-  lines <- ls_set_tag(lines, "<SPATIAL_CONFIG_FILE>", paste("Inputs", reg, stc, sep = "\\"))
-  lines <- ls_set_tag(lines, "<ECOSPACE_OUTPUT_DIR>", paste("Outputs", reg, sep = "\\"))
-  writeLines(lines, p)
-}
 
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 zip_path <- file.path(normalizePath(out_dir, winslash = "/"), paste0(pkg_name, ".zip"))

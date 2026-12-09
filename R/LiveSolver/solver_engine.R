@@ -256,18 +256,8 @@ ls_read_settings <- function(repo_root) {
 }
 
 ls_save_settings <- function(repo_root, cfg) {
-  st <- ls_read_settings(repo_root)
-  st$console_path <- cfg$model$console_path
-  tryCatch(write_json(st, ls_settings_file(repo_root), auto_unbox = TRUE, pretty = TRUE),
-           error = function(e) NULL)
-}
-
-# Where Ecospace keeps its spatial cache on this computer, found by ls_discover_cache()
-ls_remember_cache_roots <- function(repo_root, roots) {
-  if (is.null(repo_root)) return(invisible())
-  st <- ls_read_settings(repo_root)
-  st$cache_roots <- I(unique(as.character(roots)))
-  tryCatch(write_json(st, ls_settings_file(repo_root), auto_unbox = TRUE, pretty = TRUE),
+  tryCatch(write_json(list(console_path = cfg$model$console_path),
+                      ls_settings_file(repo_root), auto_unbox = TRUE, pretty = TRUE),
            error = function(e) NULL)
 }
 
@@ -292,6 +282,96 @@ ls_template_run_settings <- function(template) {
     timesteps_year    = n("<N_ECOSPACE_TIMESTEPS_YEAR>", 12),
     n_threads         = n("<N_BIOMASS_THREADS>", 15)
   )
+}
+
+# Strategy "structure": a single large structure at a known position, treated as one unit with its
+# own footprint and relief. halo = "fixed": the structure's footprint plus a fixed halo of halo_m
+# (area = length x beam + 2 (length + beam) halo + pi halo^2); "rule": the module rule (halo grows
+# with every neighbouring reef cell). sensitivity = TRUE also runs each radius in sensitivity_radii;
+# with sensitivity_all_reefs every existing reef gets that radius too, in a status quo of its own,
+# and the structure is compared with it. sensitivity_rule adds a run with the module rule.
+ls_structure_presets <- function() {
+  list(
+    "SS United States" = list(
+      name = "SS United States", lat = 30 + 7.148 / 60, lon = -(86 + 46.755 / 60),
+      length_m = 302, beam_m = 31, relief_m = 37, cost_usd = 10.1e6, halo = "fixed", halo_m = 500,
+      # Halo = how far fish perceive the structure. Fish use several senses to find prey and habitat,
+      # so the main run uses 500 m (the radius of every existing reef) and the sensitivity runs use
+      # one sense each: 5 m = hearing through particle motion, which falls below what most fish
+      # sense within a few metres of a reef (Kaplan & Mooney 2016); 30 m = sight (fish density
+      # 16-fold lower 30 m from a large Gulf artificial reef, Boswell et al. 2010); 1000 m = hearing
+      # through sound pressure (reef choruses detectable hundreds to thousands of metres away).
+      sensitivity = TRUE, sensitivity_radii = c(5, 30, 1000), sensitivity_all_reefs = TRUE,
+      sensitivity_rule = FALSE,
+      note = paste("Ocean liner (1952), scuttled by Okaloosa County, FL, on 11 Nov 2026 about 22 nmi SW of Destin",
+                   "in ~55 m, sitting upright with its upper decks ~18 m below the surface. Position: proposed",
+                   "deployment site (the as-built survey may differ slightly)."))
+  )
+}
+
+# The candidate for one structure: layers built directly (ls_apply_candidate returns them as is)
+ls_structure_candidate <- function(P, spec, halo = spec$halo %||% "fixed", radius = spec$halo_m) {
+  cell <- terra::cellFromXY(P$template, cbind(ls_num(spec$lon), ls_num(spec$lat)))
+  if (is.na(cell) || is.na(P$depth[cell]) || !P$water[cell]) stop("The structure's position is not on a water cell of the model grid.")
+  I <- P$cfg$install
+  I$unit_footprint_m2 <- ls_num(spec$length_m, 0) * ls_num(spec$beam_m, 0)
+  I$unit_height_m     <- ls_num(spec$relief_m, I$unit_height_m)
+  I$halo_base_m       <- ls_num(radius, 500)
+  P2 <- P; P2$cfg$install <- I
+  base <- list(kind = "random", install = cell, modules = 1, decom = integer(0))
+  L <- ls_apply_candidate(P2, base)
+  if (!identical(halo, "rule")) {
+    before <- P$struct0[cell]
+    len <- ls_num(spec$length_m, 0); wid <- ls_num(spec$beam_m, 0); h <- I$halo_base_m
+    area <- len * wid + 2 * (len + wid) * h + pi * h^2          # footprint buffered by the halo
+    new <- ls_poisson_cover(before, area / P$cell_area_m2[cell], ls_num(I$max_reef_fraction, 1))
+    L$structure[cell] <- new
+    if (!identical(I$displacement, "none")) {
+      room0 <- max(1e-12, 1 - before)
+      for (h in names(L$habitats)) L$habitats[[h]][cell] <- P$hab0[[h]][cell] * max(0, (room0 - (new - before)) / room0)
+    }
+    L$metrics$mean_capacity <- new
+  }
+  cost <- ls_num(spec$cost_usd, 0)
+  list(kind = "random", install = cell, modules = 1, decom = integer(0), install_cost = cost, decom_cost = 0,
+       budget_drawn = cost, feasible = TRUE, note = "", layers = L, structure = spec$name %||% "structure",
+       halo = if (identical(halo, "rule")) "rule" else "fixed", halo_m = ls_num(radius, 500))
+}
+
+# The runs of a "structure" session after the status quo: the structure with its main halo, then per
+# sensitivity radius r a status quo with every existing reef at r (sensitivity_all_reefs) and the
+# structure at r, and (sensitivity_rule) the structure with the module rule. base = the halo radius
+# of the existing reefs the run uses.
+ls_structure_plan <- function(spec) {
+  main_rule <- identical(spec$halo, "rule")
+  r0 <- ls_num(spec$halo_m, 500)
+  plan <- list(list(role = "structure", halo = if (main_rule) "rule" else "fixed", radius = r0, base = r0, suffix = ""))
+  if (isTRUE(spec$sensitivity)) {
+    radii <- suppressWarnings(as.numeric(unlist(spec$sensitivity_radii)))
+    radii <- sort(unique(radii[is.finite(radii) & radii >= 0]))
+    if (!main_rule) radii <- setdiff(radii, r0)
+    all_reefs <- !identical(spec$sensitivity_all_reefs, FALSE)
+    for (r in radii) {
+      if (all_reefs) plan[[length(plan) + 1]] <- list(role = "status_quo", radius = r, base = r, suffix = sprintf("_Status_Quo_halo_%gm", r))
+      plan[[length(plan) + 1]] <- list(role = "structure", halo = "fixed", radius = r, base = if (all_reefs) r else r0,
+                                       suffix = sprintf("_halo_%gm", r))
+    }
+    if (isTRUE(spec$sensitivity_rule) && !main_rule)
+      plan[[length(plan) + 1]] <- list(role = "structure", halo = "rule", radius = r0, base = r0, suffix = "_module_rule_halo")
+  }
+  plan
+}
+
+# The problem with every existing reef at halo radius r (the session's own when r is its radius)
+ls_structure_problem <- function(S, r) {
+  if (isTRUE(all.equal(ls_num(r), ls_num(S$cfg$install$halo_base_m, 500)))) return(S$P)
+  key <- as.character(r)
+  if (is.null(S$P_by_radius)) S$P_by_radius <- list()
+  if (is.null(S$P_by_radius[[key]])) {
+    cfg <- S$cfg; cfg$install$halo_base_m <- r
+    S$P_by_radius[[key]] <- ls_build_problem(cfg, NULL, recover = FALSE)
+  }
+  S$P_by_radius[[key]]
 }
 
 ls_default_config <- function(repo_root) {
@@ -330,15 +410,19 @@ ls_default_config <- function(repo_root) {
       reef_baseline     = "auto",  # auto: build existing reef cover from reeflocations.csv when present
                                    # (as structure_optimization.R); map: use the structure map as is
       baseline_fill_map = "structures_init.asc", # cells with reef here, in the first columns, get
-      baseline_fill_cols = 19,                    # the mean coverage of the CSV cells (the Alabama
-                                                  # reef zone, which has no point data)
+      baseline_fill_cols = 19,                    # the mean coverage of the CSV cells (the western
+                                                  # zone, which has no public point data)
+      baseline_zone_map = "structures_supplement_cover.asc", # if present: per-cell cover of that zone
+                                                     # (R/build_supplementary_reef_cover.R), used instead
       existing_cover    = "auto"   # auto: keep fractional maps, give presence (0/1) maps one module's cover;
                                    # as_mapped: keep values; one_module: one module's cover per structure cell
     ),
     strategy = list(
-      type          = "install",  # install | decommission | mixed
+      type          = "install",  # install | decommission | mixed | structure (one specific structure)
       shared_budget = FALSE        # mixed only: decommissioning spends from the installation budget
     ),
+    # Strategy "structure": one specific structure (e.g. a scuttled ship) compared with the status quo
+    structure = ls_structure_presets()[["SS United States"]],
     # Reef modules (structure_optimization.R reef_params): standard prefab concrete modules
     install = list(
       budget                = 6000000, # each scenario draws a random budget up to this (USD)
@@ -400,7 +484,8 @@ ls_default_config <- function(repo_root) {
       max_retries       = 50
     ),
     econ = ls_default_econ(),
-    objectives = ls_default_objectives()
+    objectives = ls_default_objectives(),
+    display = list(map_area = "all")   # maps show "all" of the model area or "florida" only
   )
 }
 
@@ -455,35 +540,36 @@ ls_read_reef_csv <- function(csv) {
 
 # Baseline reef cover (fn.generate_baseline_map in structure_optimization.R): each reef covers a halo
 # of radius halo_m; a cell's value is the share of its 10 m sub-grid inside any halo of its reefs.
-# Cells with reef in fill_map within the first fill_cols columns (the Alabama zone, no point data)
+# Cells with reef in fill_map within the first fill_cols columns (the western zone, no public point data)
 # get the mean coverage of the CSV cells to their east. Land and cells excluded (< 0.5) are set to 0.
 # Returns values in the template's cell order. Cached, because the preview rebuilds the problem often.
 ls_baseline_cache <- new.env()
-ls_reef_baseline <- function(csv, template, halo_m = 500, fill_map = NA, fill_cols = 19, excl_file = NA) {
-  key <- paste(csv, file.mtime(csv), halo_m, fill_map, if (!is.na(fill_map)) file.mtime(fill_map),
-               fill_cols, excl_file, if (!is.na(excl_file)) file.mtime(excl_file),
-               paste(as.vector(ext(template)), collapse = ","), nrow(template), ncol(template))
-  if (!is.null(ls_baseline_cache[[key]])) return(ls_baseline_cache[[key]])
-
-  pts  <- ls_read_reef_csv(csv)
+# Share of each cell covered by halos of `halo_m` around structures at lon/lat (10 m sub-grid);
+# returned bottom row first, as a matrix [row from bottom, column]
+ls_halo_cover <- function(lon, lat, template, halo_m = 500, sub = 10) {
   nr <- nrow(template); nc <- ncol(template)
   x0 <- xmin(template); y0 <- ymin(template); cs <- res(template)[1]
-  cx <- floor((pts$lon - x0) / cs); cy <- floor((pts$lat - y0) / cs)   # cy counts rows from the bottom
-  ok <- cx >= 0 & cx < nc & cy >= 0 & cy < nr
-  pts <- pts[ok, ]; cx <- cx[ok]; cy <- cy[ok]
+  cx <- floor((lon - x0) / cs); cy <- floor((lat - y0) / cs)            # cy counts rows from the bottom
+  ok <- !is.na(cx) & !is.na(cy) & cx >= 0 & cx < nc & cy >= 0 & cy < nr
+  lon <- lon[ok]; lat <- lat[ok]; cx <- cx[ok]; cy <- cy[ok]
   cov <- matrix(0, nr, nc)                                             # [cy + 1, cx + 1], bottom row first
-  sub <- 10
   for (k in unique(cy * nc + cx)) {
     j <- which(cy * nc + cx == k); y <- cy[j[1]]; x <- cx[j[1]]
     lat_rad <- (y0 + y * cs) * pi / 180
     m_lat <- 111132.954 - 559.822 * cos(2 * lat_rad) + 1.175 * cos(4 * lat_rad)
     m_lon <- 111412.84 * cos(lat_rad) - 93.5 * cos(3 * lat_rad)
+    # Halos smaller than a few sub-grid steps cannot be resolved on it; they rarely overlap, so the
+    # cover is the Poisson union of n discs of radius halo_m
+    if (halo_m < 5 * sub) {
+      cov[y + 1, x + 1] <- 1 - exp(-length(j) * pi * halo_m^2 / (cs * m_lon * cs * m_lat))
+      next
+    }
     gw <- ceiling(cs * m_lon / sub) + 1; gh <- ceiling(cs * m_lat / sub) + 1
     hit <- matrix(FALSE, gh, gw)
     r <- halo_m / sub
     for (i in j) {
-      px <- (pts$lon[i] - (x0 + x * cs)) * m_lon / sub + 1
-      py <- (pts$lat[i] - (y0 + y * cs)) * m_lat / sub + 1
+      px <- (lon[i] - (x0 + x * cs)) * m_lon / sub + 1
+      py <- (lat[i] - (y0 + y * cs)) * m_lat / sub + 1
       cols <- max(1, ceiling(px - r)):min(gw, floor(px + r))
       rows <- max(1, ceiling(py - r)):min(gh, floor(py + r))
       if (length(cols) && length(rows) && min(cols) <= max(cols) && min(rows) <= max(rows)) {
@@ -493,12 +579,36 @@ ls_reef_baseline <- function(csv, template, halo_m = 500, fill_map = NA, fill_co
     }
     cov[y + 1, x + 1] <- sum(hit) / (gw * gh)
   }
+  attr(cov, "n_points") <- length(lon)
+  cov
+}
+
+# zone_map: per-cell cover for the first fill_cols columns (the western zone, built from structure
+# positions that cannot be published; see R/build_supplementary_reef_cover.R). Without it those
+# columns get the mean cover of the CSV cells wherever fill_map has reef.
+ls_reef_baseline <- function(csv, template, halo_m = 500, fill_map = NA, fill_cols = 19, excl_file = NA, zone_map = NA) {
+  key <- paste(csv, file.mtime(csv), halo_m, fill_map, if (!is.na(fill_map)) file.mtime(fill_map),
+               fill_cols, excl_file, if (!is.na(excl_file)) file.mtime(excl_file),
+               zone_map, if (!is.na(zone_map)) file.mtime(zone_map),
+               paste(as.vector(ext(template)), collapse = ","), nrow(template), ncol(template))
+  if (!is.null(ls_baseline_cache[[key]])) return(ls_baseline_cache[[key]])
+
+  pts  <- ls_read_reef_csv(csv)
+  nr <- nrow(template); nc <- ncol(template)
+  cov <- ls_halo_cover(pts$lon, pts$lat, template, halo_m)
+  n_reefs <- attr(cov, "n_points")
   vals <- as.vector(t(cov[nr:1, , drop = FALSE]))                     # to template cell order (top row first)
 
   fill_cols <- min(max(0, fill_cols), nc - 1)
   east <- cov[, (fill_cols + 1):nc]
   mean_cov <- if (any(east > 0)) mean(east[east > 0]) else NA
-  if (!is.na(fill_map) && !is.na(mean_cov) && fill_cols > 0) {
+  zone <- NA_character_
+  if (!is.na(zone_map) && fill_cols > 0) {
+    zv <- ls_read_layer(zone_map, template); zv[is.na(zv) | zv < 0] <- 0
+    col <- (seq_along(vals) - 1) %% nc + 1
+    vals[col <= fill_cols] <- pmin(1, zv[col <= fill_cols])
+    zone <- basename(zone_map)
+  } else if (!is.na(fill_map) && !is.na(mean_cov) && fill_cols > 0) {
     fm <- ls_read_layer(fill_map, template); fm[is.na(fm)] <- 0
     col <- (seq_along(vals) - 1) %% nc + 1
     vals[col <= fill_cols & fm > 0] <- mean_cov
@@ -509,7 +619,7 @@ ls_reef_baseline <- function(csv, template, halo_m = 500, fill_map = NA, fill_co
     ex <- ls_read_layer(excl_file, template); ex[is.na(ex)] <- 0
     vals[ex < 0.5] <- 0
   }
-  attr(vals, "n_reefs") <- nrow(pts); attr(vals, "mean_cover") <- mean_cov
+  attr(vals, "n_reefs") <- n_reefs; attr(vals, "mean_cover") <- mean_cov; attr(vals, "zone_map") <- zone
   ls_baseline_cache[[key]] <- vals
   vals
 }
@@ -709,10 +819,15 @@ ls_build_problem <- function(cfg, session_dir = NULL, recover = TRUE) {
   if (!is.na(baseline_csv)) {
     excl_f <- pristine_file(file.path(inputs_dir, I$exclusions_file %||% "exclusions.asc"))
     fill_f <- pristine_file(file.path(inputs_dir, L$baseline_fill_map %||% "structures_init.asc"))
+    zone_base <- L$baseline_zone_map %||% "structures_supplement_cover.asc"
+    zone_r <- sub("\\.asc$", sprintf("_%gm.asc", ls_num(I$halo_base_m, 500)), zone_base)   # cover for this halo radius
+    zone_f <- pristine_file(file.path(inputs_dir, zone_r))
+    if (!file.exists(zone_f)) zone_f <- pristine_file(file.path(inputs_dir, zone_base))
     struct0 <- ls_reef_baseline(baseline_csv, template, ls_num(I$halo_base_m, 500),
                                 if (file.exists(fill_f)) fill_f else NA_character_,
                                 ls_num(L$baseline_fill_cols, 19),
-                                if (file.exists(excl_f)) excl_f else NA_character_)
+                                if (file.exists(excl_f)) excl_f else NA_character_,
+                                if (file.exists(zone_f)) zone_f else NA_character_)
   }
   raw_hab <- setNames(lapply(natural, function(h) ls_read_layer(pristine_file(used$file[used$name == h]), template, "bilinear")), natural)
 
@@ -803,7 +918,7 @@ ls_problem_summary <- function(P) {
   uf <- P$cap_increment[P$install_valid]
   dc <- P$decom_cost[P$decom_eligible]
   rng <- function(x, f) if (length(x)) { r <- range(x); if (diff(r) < 1e-9 * max(1, abs(r[1]))) f(r[1]) else paste(f(r[1]), "-", f(r[2])) } else "-"
-  data.frame(
+  out <- data.frame(
     item = c("Grid (rows x cols)", "Water cells", "Pristine maps", "Existing reefs from", "Existing structure cells",
              "Existing structure cover (min - max of cell)", "Cells eligible for modules",
              "Cost per module", "Cell cover from one module", "Budget per scenario",
@@ -812,9 +927,10 @@ ls_problem_summary <- function(P) {
       sprintf("%d x %d", P$nr, P$nc), sum(P$water),
       if (is.null(P$pristine_dir)) "Inputs folder" else basename(P$pristine_dir),
       if (is.na(P$baseline_csv %||% NA)) "structure map" else
-        sprintf("%s (%d reefs in the grid, %s halo; fill cover %s)", basename(P$baseline_csv),
+        sprintf("%s (%d reefs in the grid, %s halo); western zone: %s", basename(P$baseline_csv),
                 attr(P$struct0, "n_reefs") %||% 0L, paste0(ls_num(I$halo_base_m, 500), " m"),
-                ls_pct(attr(P$struct0, "mean_cover") %||% NA)),
+                if (!is.na(attr(P$struct0, "zone_map") %||% NA)) attr(P$struct0, "zone_map") else
+                  paste("mean Florida cover", ls_pct(attr(P$struct0, "mean_cover") %||% NA))),
       sum(P$struct0 > 0),
       if (any(P$struct0 > 0)) paste(ls_pct(min(P$struct0[P$struct0 > 0])), "-", ls_pct(max(P$struct0))) else "-",
       length(P$install_valid),
@@ -827,6 +943,23 @@ ls_problem_summary <- function(P) {
     ),
     stringsAsFactors = FALSE
   )
+  if (!identical(P$cfg$strategy$type, "structure")) return(out)
+  # Strategy "structure": the module and removal rows do not apply; describe the structure instead
+  sp <- P$cfg$structure
+  out <- out[out$item %in% c("Grid (rows x cols)", "Water cells", "Pristine maps", "Existing reefs from",
+                             "Existing structure cells", "Existing structure cover (min - max of cell)"), ]
+  extra <- tryCatch({
+    fx <- ls_structure_candidate(P, sp, "fixed"); ru <- ls_structure_candidate(P, sp, "rule")
+    cell <- fx$install; rc <- terra::rowColFromCell(P$template, cell)
+    plan <- Filter(function(v) v$role == "structure", ls_structure_plan(sp))
+    sens <- vapply(plan[-1], function(v) if (v$halo == "rule") "module rule" else sprintf("%g m", v$radius), "")
+    c(sprintf("%s: %.0f x %.0f m, %.0f m relief, %s", sp$name, ls_num(sp$length_m), ls_num(sp$beam_m), ls_num(sp$relief_m), ls_usd(ls_num(sp$cost_usd, 0))),
+      sprintf("cell %d (row %d, column %d), depth %.0f m", cell, rc[1], rc[2], P$depth[cell]),
+      sprintf("%s (status quo) -> %s (%s m halo)%s", ls_pct(P$struct0[cell]), ls_pct(fx$layers$structure[cell]), ls_num(sp$halo_m, 500),
+              if (length(sens)) sprintf("; sensitivity runs: %s%s", paste(sens, collapse = ", "),
+                                        if (!identical(sp$sensitivity_all_reefs, FALSE)) ", each with every reef at that radius" else "") else ""))
+  }, error = function(e) c(sp$name %||% "structure", conditionMessage(e), "-"))
+  rbind(out, data.frame(item = c("Structure", "Position on the grid", "Reef cover in its cell"), value = extra, stringsAsFactors = FALSE))
 }
 
 # Candidate Generation ----
@@ -948,6 +1081,7 @@ ls_check_candidate <- function(P, cand) {
 ls_generate_candidate <- function(P, kind = "random", parent = NULL) {
   cfg  <- P$cfg
   type <- cfg$strategy$type
+  if (identical(type, "structure") && kind != "baseline_none") return(ls_structure_candidate(P, cfg$structure))
   do_i <- type %in% c("install", "mixed")
   do_d <- type %in% c("decommission", "mixed")
   inst_budget  <- ls_limit(cfg$install$budget)
@@ -981,6 +1115,7 @@ ls_generate_candidate <- function(P, kind = "random", parent = NULL) {
 # Habitat Layer Construction ----
 
 ls_apply_candidate <- function(P, cand) {
+  if (!is.null(cand$layers)) return(cand$layers)   # built elsewhere (strategy "structure")
   I <- P$cfg$install; D <- P$cfg$decom
   s    <- P$struct0
   habs <- P$hab0
@@ -1293,7 +1428,8 @@ ls_strip_scores <- function(df) {
 # with weight > 0. Absolute gains are converted to pounds (whole model area) and dollars.
 ls_score <- function(df, objectives, area_km2 = 1, econ = ls_default_econ(), roi_objective = "RS_Catch",
                      revenue_objective = "Total_Revenue") {
-  ok <- df$finished %in% TRUE & df$kind != "probe"   # a probe run read the wrong maps; never scored
+  # A probe run read the wrong maps; sensitivity runs have a status quo of their own (group_changes.csv)
+  ok <- df$finished %in% TRUE & !df$kind %in% c("probe", "sensitivity", "sensitivity_baseline")
   df$Composite_Score <- NA_real_
   df$Pareto <- FALSE
   df$Cost_Frontier <- FALSE
@@ -1386,7 +1522,6 @@ ls_score <- function(df, objectives, area_km2 = 1, econ = ls_default_econ(), roi
 ls_new_session <- function(cfg, repo_root) {
   S <- new.env()
   S$cfg <- cfg
-  S$repo_root <- repo_root
   out_root <- file.path(repo_root, "Outputs", cfg$model$region)
   S$session_dir <- file.path(out_root, paste0("LiveSolver_", format(Sys.time(), "%Y%m%d_%H%M%S")))
   dir.create(S$session_dir, recursive = TRUE, showWarnings = FALSE)
@@ -1403,7 +1538,8 @@ ls_new_session <- function(cfg, repo_root) {
   ls_save_config(cfg, file.path(S$session_dir, "solver_config.json"))
   if (!isTRUE(cfg$search$dry_run)) ls_save_settings(repo_root, cfg)
 
-  S$total_runs <- round(ls_num(cfg$search$iterations, 100)) + 1   # + the status quo run
+  S$total_runs <- if (identical(cfg$strategy$type, "structure")) 1 + length(ls_structure_plan(cfg$structure)) else
+    round(ls_num(cfg$search$iterations, 100)) + 1                   # + the status quo run
   S$i       <- 0
   S$results <- NULL
   S$cands   <- list()
@@ -1433,18 +1569,13 @@ ls_new_session <- function(cfg, repo_root) {
     S$spatiallog <- file.path(dirname(cfg$model$model_file),
                               paste0(sub("\\.eweaccdb$", "", basename(cfg$model$model_file)), "_spatiallog.txt"))
     S$guids <- S$P$layers$guid[!is.na(S$P$layers$guid)]
-    # Cache folders found on this computer in earlier sessions, then a search for this model's layers
-    known <- as.character(unlist(ls_read_settings(repo_root)$cache_roots))
-    S$cache_roots <- known[dir.exists(known)]
-    ls_discover_cache(S)
-    roots <- ls_ewe_cache_roots(S$cache_roots)
+    roots <- ls_ewe_cache_roots()
     ls_log(S, if (length(roots)) paste("Ecospace spatial cache:", paste(roots, collapse = "; "),
                                        "- this model's layers are cleared from it before every run") else
-      "No cached copies of this model's maps on this computer yet; the solver looks for them again after the first run.")
+      "No Ecospace spatial cache yet; it is looked for again (and cleared) before every run.")
   }
   S$alerts <- character()
   S$alert_keys <- character()
-  S$started_at <- Sys.time()
   started <- TRUE
   ls_log(S, sprintf("Session %s | %s | strategy: %s | %d runs%s", basename(S$session_dir), basename(cfg$model$model_file),
                     cfg$strategy$type, S$total_runs, if (isTRUE(cfg$search$dry_run)) " | DRY RUN (synthetic objectives)" else ""))
@@ -1543,16 +1674,36 @@ ls_next_job <- function(S) {
   # Run 1 is the status quo; it is repeated if Ecospace turned out to read maps elsewhere (see ls_check_run)
   redo <- isTRUE(S$redo_status_quo)
   S$redo_status_quo <- FALSE
-  # A layout repeated after its run turned out to read cached maps (see ls_check_run)
-  again <- if (!redo && idx != 1) S$redo_cand else NULL
-  if (!is.null(again)) S$redo_cand <- NULL
-  kind <- if (idx == 1 || redo) "baseline_none" else if (!is.null(again)) again$kind else {
+  kind <- if (idx == 1 || redo) "baseline_none" else {
     n_done <- sum(S$results$kind %in% c("random", "evolutionary"))
     if (cfg$search$algorithm == "evolutionary" && n_done >= ls_num(cfg$search$warmup, 0) && !is.null(ls_pick_parent(S))) "evolutionary" else "random"
   }
-  cand <- again$cand
-  if (!is.null(again)) ls_log(S, sprintf("Run_%04d repeats the layout of %s with the cache cleared.", idx, again$of))
-  for (attempt in seq_len(if (is.null(cand)) max(1, ls_num(cfg$search$max_retries, 50)) else 0)) {
+  cand <- NULL
+  if (identical(cfg$strategy$type, "structure") && kind != "baseline_none") {
+    sp <- cfg$structure
+    plan <- ls_structure_plan(sp)
+    S$structure_k <- (S$structure_k %||% 0) + 1
+    v <- plan[[min(length(plan), S$structure_k)]]
+    Pb <- ls_structure_problem(S, v$base)
+    sens <- !isTRUE(all.equal(v$base, ls_num(cfg$install$halo_base_m, 500)))
+    if (v$role == "status_quo") {
+      cand <- list(kind = "sensitivity_baseline", install = integer(0), modules = numeric(0), decom = integer(0),
+                   install_cost = 0, decom_cost = 0, budget_drawn = 0, feasible = TRUE, note = "", halo_m = v$base,
+                   layers = ls_apply_candidate(Pb, list(install = integer(0), modules = numeric(0), decom = integer(0))))
+      kind <- "sensitivity_baseline"
+      run_name <- sprintf("Run_%04d%s", idx, v$suffix)
+    } else {
+      cand <- ls_structure_candidate(Pb, sp, v$halo, v$radius)
+      cand$base_m <- v$base
+      if (sens) kind <- "sensitivity"
+      run_name <- sprintf("Run_%04d_%s%s", idx, gsub("[^A-Za-z0-9]+", "_", sp$name %||% "Structure"), v$suffix)
+    }
+    cand$kind <- kind
+    S$cands[[run_name]] <- cand
+    return(list(idx = idx, run = run_name, kind = kind, cand = cand,
+                run_dir = file.path(S$session_dir, run_name), started = Sys.time()))
+  }
+  for (attempt in seq_len(max(1, ls_num(cfg$search$max_retries, 50)))) {
     cand <- ls_generate_candidate(S$P, kind, if (kind == "evolutionary") ls_pick_parent(S) else NULL)
     if (kind == "baseline_none") break
     if (cand$feasible && !ls_candidate_key(cand) %in% S$seen) break
@@ -1601,8 +1752,8 @@ ls_start_job <- function(S, job) {
     }
   }
   # Ecospace caches converted habitat layers and reuses them instead of re-reading the files
-  job$cache_cleared <- ls_clear_ewe_cache(S$guids, S$cache_roots)
-  left <- list.files(ls_ewe_cache_dirs(S$guids, S$cache_roots), recursive = TRUE, full.names = TRUE)   # could not be deleted
+  ls_clear_ewe_cache(S$guids)
+  left <- list.files(ls_ewe_cache_dirs(S$guids), recursive = TRUE, full.names = TRUE)   # could not be deleted
   job$cache_left <- setNames(as.numeric(file.mtime(left)), left)
   cmd <- ls_write_cmd(P, job$run_dir, S$stconfig)
 
@@ -1686,93 +1837,27 @@ ls_finish_job <- function(S, job) {
 }
 
 # Ecospace's spatial data cache (EwECore cSpatialDataCache): converted copies of each external
-# layer in a folder named after the dataset's GUID (\<GUID>\<extent>\<cell size>\<date>...),
-# keyed only by GUID, extent, cell size and date. A rewritten map file never invalidates it, so the
-# solver deletes this model's GUID folders before every run and Ecospace has to read the maps again.
-# Where the cache lives depends on the console version and the computer (%APPDATA%\<product>\Cache\
-# Spatial on the development machine), so the solver searches for it and remembers what it finds.
-
-# Folders searched for the cache: the user's application-data, temp and Documents folders, plus extras
-ls_cache_search_bases <- function(extra = character()) {
-  home <- Sys.getenv("USERPROFILE", Sys.getenv("HOME"))
-  b <- c(Sys.getenv(c("APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "TEMP", "TMP")), file.path(home, "Documents"), extra)
-  b <- b[nzchar(b) & dir.exists(b)]
-  unique(normalizePath(b, winslash = "/"))
-}
-
-# Large folders that never hold Ecospace's cache; skipped to keep the search quick
-ls_cache_skip <- c("microsoft", "google", "mozilla", "packages", "node_modules", "npm-cache", "pip", "conda",
-                   "onedrive", "rstudio", "renv", "r", "git", ".git", "dropbox", "zoom", "slack", "teams",
-                   "discord", "spotify", "adobe", "nvidia", "intel", "jetbrains", "code", "windowsapps")
-
-# Breadth-first search for folders named after any of `guids`, at most `depth` levels below `bases`
-# and for at most `budget_sec` seconds
-ls_find_guid_dirs <- function(guids, bases, depth = 6, budget_sec = 30) {
-  guids <- tolower(guids)
-  t0 <- Sys.time()
-  hits <- character()
-  frontier <- bases
-  for (d in 0:depth) {
-    if (!length(frontier) || as.numeric(difftime(Sys.time(), t0, units = "secs")) > budget_sec) break
-    kids <- unlist(lapply(frontier, function(f) tryCatch(list.dirs(f, recursive = FALSE, full.names = TRUE),
-                                                          error = function(e) character())))
-    nm <- tolower(basename(kids))
-    hits <- c(hits, kids[nm %in% guids])
-    frontier <- kids[!nm %in% c(guids, ls_cache_skip)]
-  }
-  unique(normalizePath(hits, winslash = "/"))
-}
-
-# A GUID folder counts as Ecospace's cache when it sits in a folder called Spatial or anywhere under
-# a folder whose name contains "cache"; nothing else is ever deleted
-ls_is_cache_dir <- function(d) {
-  vapply(d, function(x) {
-    parts <- tolower(strsplit(gsub("\\\\", "/", dirname(x)), "/")[[1]])
-    basename(tolower(dirname(x))) == "spatial" || any(grepl("cache", parts, fixed = TRUE))
-  }, logical(1), USE.NAMES = FALSE)
-}
-
-# Cache folders (parents of the GUID folders) known on this computer: the usual places plus any
-# found by a search
-ls_ewe_cache_roots <- function(extra = character()) {
+# layer under %APPDATA%\<console product name>\Cache\Spatial\<dataset GUID>\..., keyed only by
+# GUID, extent, cell size and date. A rewritten map file never invalidates it, so the solver deletes
+# this model's GUID folders before every run and Ecospace has to read the maps again.
+ls_ewe_cache_roots <- function() {
   base <- Sys.getenv(c("APPDATA", "LOCALAPPDATA"))
   base <- unique(base[nzchar(base) & dir.exists(base)])
-  roots <- c(file.path(unlist(lapply(base, list.dirs, recursive = FALSE, full.names = TRUE)), "Cache", "Spatial"), extra)
-  unique(normalizePath(roots[dir.exists(roots)], winslash = "/"))
+  roots <- file.path(unlist(lapply(base, list.dirs, recursive = FALSE, full.names = TRUE)), "Cache", "Spatial")
+  roots[dir.exists(roots)]
 }
 
-ls_ewe_cache_dirs <- function(guids, extra = character()) {
-  roots <- ls_ewe_cache_roots(extra)
+ls_ewe_cache_dirs <- function(guids) {
+  roots <- ls_ewe_cache_roots()
   if (!length(roots) || !length(guids)) return(character())
   d <- as.vector(outer(roots, guids, file.path))
   d[dir.exists(d)]
 }
 
-ls_clear_ewe_cache <- function(guids, extra = character()) {
-  d <- ls_ewe_cache_dirs(guids, extra)
+ls_clear_ewe_cache <- function(guids) {
+  d <- ls_ewe_cache_dirs(guids)
   unlink(d, recursive = TRUE, force = TRUE)
   invisible(d)
-}
-
-# Searches this computer for the model's cached layers and adds their folders to S$cache_roots (and
-# to the machine's settings, so later sessions look there straight away). Returns the new folders.
-ls_discover_cache <- function(S, depth = 6, budget_sec = 30, extra_bases = character()) {
-  bases <- ls_cache_search_bases(c(extra_bases, dirname(S$cfg$model$console_path)))
-  hits <- ls_find_guid_dirs(S$guids, bases, depth, budget_sec)
-  cache <- hits[ls_is_cache_dir(hits)]
-  other <- setdiff(hits, cache)
-  if (length(other)) {
-    S$guid_dirs_other <- unique(c(S$guid_dirs_other, other))
-    ls_log(S, sprintf("Folders named after this model's map datasets but not in a cache folder (left alone): %s",
-                      paste(other, collapse = "; ")))
-  }
-  S$cache_searched <- unique(c(S$cache_searched, bases))
-  new <- setdiff(unique(dirname(cache)), S$cache_roots)
-  if (length(new)) {
-    S$cache_roots <- c(S$cache_roots, new)
-    ls_remember_cache_roots(S$repo_root, S$cache_roots)
-  }
-  new
 }
 
 # Diagnostics after a real run: did Ecospace read this run's structure map, and did anything change?
@@ -1804,112 +1889,19 @@ ls_check_grid <- function(S, log_lines) {
   }
 }
 
-# What a spatial log says Ecospace did: console version, which habitat each dataset feeds, and for
-# each habitat the files it read or the layers it took from its cache
-ls_parse_spatiallog <- function(lines) {
-  hdr <- function(k) {
-    v <- grep(paste0("^\"?", k, "\"?,"), lines, value = TRUE)[1]
-    if (is.na(v)) NA_character_ else gsub('^"|"$', "", sub(paste0("^\"?", k, "\"?,"), "", v))
-  }
-  lay <- regmatches(lines, regexec('^"Layer [0-9]+ (.*)",(.*)$', lines))
-  lay <- lay[lengths(lay) == 3]
-  layers <- data.frame(habitat = vapply(lay, `[`, "", 2), dataset = trimws(vapply(lay, `[`, "", 3)), stringsAsFactors = FALSE)
-  ev <- list(); cur <- NA_character_
-  for (ln in lines) {
-    m <- regmatches(ln, regexec("Accessing external data into Habitat \\((.*)\\)", ln))[[1]]
-    if (length(m) == 2) { cur <- m[2]; next }
-    if (is.na(cur) || !grepl("^Status", ln)) next
-    ev[[length(ev) + 1]] <- data.frame(
-      habitat = cur, file = if (grepl("Loaded data from '", ln)) sub(".*Loaded data from '(.*)'.*", "\\1", ln) else NA_character_,
-      cache = grepl("cache", ln, ignore.case = TRUE), text = trimws(ln), stringsAsFactors = FALSE)
-  }
-  events <- if (length(ev)) do.call(rbind, ev) else data.frame(habitat = character(), file = character(), cache = logical(), text = character())
-  list(version = hdr("EwEVersion"), layers = layers, events = events)
-}
-
-# How Ecospace got one dataset's layer in a run: "file" (read the solver's map), "other" (read a
-# different file), "cache" (took it from its cache), "none" (never accessed it), or "unknown" (no log)
-ls_layer_source <- function(info, dataset, target) {
-  if (is.null(info)) return(list(how = "unknown"))
-  norm <- function(x) tolower(gsub("\\\\", "/", x))
-  hab <- info$layers$habitat[tolower(info$layers$dataset) == tolower(dataset)]
-  e <- info$events[if (length(hab)) info$events$habitat %in% hab else grepl(dataset, info$events$file, ignore.case = TRUE), , drop = FALSE]
-  if (!nrow(e)) return(list(how = "none", habitat = hab))
-  files <- unique(e$file[!is.na(e$file)])
-  if (any(e$cache)) return(list(how = "cache", habitat = hab, files = files, text = e$text[e$cache][1]))
-  if (any(norm(files) == norm(target))) return(list(how = "file", habitat = hab, files = files))
-  if (length(files)) return(list(how = "other", habitat = hab, files = files))
-  list(how = "none", habitat = hab)
-}
-
-# The spatial log Ecospace wrote during this run: next to the model, or (other console versions) in
-# the run's output folder or the console's folder
-ls_find_spatiallog <- function(S, job) {
-  cand <- c(S$spatiallog, list.files(unique(c(job$run_dir, dirname(S$cfg$model$console_path), dirname(S$cfg$model$model_file))),
-                                     pattern = "spatial.*log.*\\.txt$", recursive = TRUE, full.names = TRUE, ignore.case = TRUE))
-  cand <- unique(cand[!is.na(cand) & file.exists(cand)])
-  cand <- cand[basename(cand) != "spatiallog.txt" | dirname(cand) != job$run_dir]   # not the solver's own copy
-  fresh <- cand[file.mtime(cand) >= job$started - 5]
-  if (!length(fresh)) return(NULL)
-  fresh[which.max(file.mtime(fresh))]
-}
-
-# Plain-language reason why a scenario that changed the maps gave exactly the status quo's outcomes
-ls_explain_identical <- function(S, job, src) {
-  struct <- S$cfg$layers$structure_layer
-  target <- S$targets[[struct]]
-  guid   <- S$P$layers$guid[S$P$layers$name == struct][1]
-  ver    <- if (!is.null(job$log_info$version) && !is.na(job$log_info$version)) sprintf(" (Ecospace %s)", job$log_info$version) else ""
-  searched <- if (length(S$cache_searched)) paste(S$cache_searched, collapse = "; ") else "none"
-  switch(src$how,
-    unknown = sprintf(paste("Ecospace wrote no spatial log for this run, so it probably ran without the external habitat maps.",
-                            "Check that the console version supports this model's spatial configuration (%s).", "Console: %s"),
-                      basename(S$cfg$model$stconfig), S$cfg$model$console_path),
-    none = sprintf(paste("Ecospace never accessed the %s layer during this run%s, so it used the reef map stored inside the model.",
-                         "The model's habitat may not be linked to the spatial configuration's dataset (GUID %s), or the console",
-                         "does not support that dataset type."), struct, ver, guid),
-    other = sprintf("Ecospace read the %s map from %s instead of the file the solver wrote (%s)%s.",
-                    struct, paste(src$files, collapse = ", "), target, ver),
-    cache = if (length(job$cache_cleared)) {
-      sprintf(paste("Ecospace took the %s layer from its cache even though the solver cleared %s before the run%s.",
-                    "Another copy of Ecospace (the EwE desktop program or a second console) is probably open and holding",
-                    "the cache: close it and start again."), struct, paste(dirname(job$cache_cleared), collapse = ", "), ver)
-    } else {
-      sprintf(paste("Ecospace took the %s layer from its cache instead of reading the new map file%s, and the solver could not",
-                    "find that cache on this computer (searched %s). Search the computer for a folder named %s, delete it,",
-                    "and send its location to the Live Solver maintainers."), struct, ver, searched, guid)
-    },
-    file = sprintf(paste("Ecospace read the new %s map (%s)%s, so the maps reach the model, but no outcome changed.",
-                         "The changed cells may be ones where the model gives reef no effect on the objective species,",
-                         "or the change is too small to register. Compare the maps in %s with the status quo's."),
-                   struct, target, ver, file.path(job$run, "Maps")))
-}
-
 ls_check_run <- function(S, job, obj) {
   norm_path <- function(x) tolower(gsub("\\\\", "/", x))
-  log <- ls_find_spatiallog(S, job)
+  log <- S$spatiallog
   loaded <- character()
-  job$log_info <- NULL
-  if (!is.null(log)) {
-    if (!identical(norm_path(log), norm_path(S$spatiallog))) {
-      ls_log(S, sprintf("Ecospace writes its spatial log to %s; the solver reads it from there.", log))
-      S$spatiallog <- log
-    }
+  if (!is.null(log) && file.exists(log) && file.mtime(log) >= job$started - 5) {
     file.copy(log, file.path(job$run_dir, "spatiallog.txt"), overwrite = TRUE)
     log_lines <- readLines(log, warn = FALSE)
-    job$log_info <- ls_parse_spatiallog(log_lines)
     loaded <- unique(sub(".*Loaded data from '(.*)'.*", "\\1", grep("Loaded data from '", log_lines, value = TRUE)))
     ls_check_grid(S, log_lines)
-    # The first run creates the cache on a computer that has never run this model: find it now
-    if (job$kind == "baseline_none" && !length(ls_ewe_cache_dirs(S$guids, S$cache_roots))) {
-      new <- ls_discover_cache(S)
-      if (length(new)) ls_log(S, sprintf("Found Ecospace's spatial cache at %s; this model's layers are cleared from it before every run.",
-                                         paste(new, collapse = "; ")))
-    }
     # Ecospace reports cached layers as "Loaded from cache" even when it filled the cache from the
     # maps during this run. The run is stale only if a cache entry for this model could not be deleted
     # beforehand (for example because another program had it open) and Ecospace did not rewrite it.
-    cached <- list.files(ls_ewe_cache_dirs(S$guids, S$cache_roots), recursive = TRUE, full.names = TRUE)
+    cached <- list.files(ls_ewe_cache_dirs(S$guids), recursive = TRUE, full.names = TRUE)
     left   <- job$cache_left %||% numeric()
     stale  <- cached[cached %in% names(left) & as.numeric(file.mtime(cached)) <= left[cached]]
     if (length(stale)) {
@@ -1925,18 +1917,8 @@ ls_check_run <- function(S, job, obj) {
     }
     if (length(cached)) ls_log(S, sprintf("%s: Ecospace cached this run's layers afresh (%d file(s)).", job$run, length(cached)))
   } else {
-    ls_alert(S, sprintf("%s: Ecospace wrote no spatial log (%s), so the solver cannot confirm which maps it read.", job$run, S$spatiallog),
+    ls_alert(S, sprintf("%s: Ecospace wrote no spatial log (%s), so the solver cannot confirm which maps it read.", job$run, log),
              key = "no_spatiallog")
-  }
-  src <- ls_layer_source(job$log_info, S$cfg$layers$structure_layer, S$targets[[S$cfg$layers$structure_layer]])
-  if (job$kind == "baseline_none" && !isTRUE(S$source_logged)) {
-    S$source_logged <- TRUE
-    ls_log(S, sprintf("%s: %s; reef layer %s.", job$run,
-                      if (!is.null(job$log_info$version) && !is.na(job$log_info$version)) paste("Ecospace", job$log_info$version) else "Ecospace version not reported",
-                      switch(src$how, file = paste("read from", S$targets[[S$cfg$layers$structure_layer]]),
-                             other = paste("read from", paste(src$files, collapse = ", ")),
-                             cache = "taken from Ecospace's cache", none = "not accessed (the model's own map was used)",
-                             unknown = "source unknown (no spatial log)")))
   }
 
   # Ecospace may read the maps listed in the STConfig saved with the model, not the one passed to it.
@@ -1976,43 +1958,56 @@ ls_check_run <- function(S, job, obj) {
   }
   sq <- S$results[S$results$kind == "baseline_none" & S$results$finished %in% TRUE & S$results$run != job$run, , drop = FALSE]
   changed <- length(job$cand$install) + length(job$cand$decom) > 0
-  if (job$kind != "baseline_none" && changed && nrow(sq)) {
+  if (job$kind %in% c("random", "evolutionary") && changed && nrow(sq)) {
     same <- vapply(names(obj), function(n) isTRUE(all.equal(as.numeric(obj[[n]]), as.numeric(sq[[n]][1]), tolerance = 0)), logical(1))
     if (all(same)) {
-      n_changed <- length(job$cand$install) + length(job$cand$decom)
-      # The usual cause is Ecospace reusing its cache from a folder the solver did not know about: search
-      # more widely, clear what is found and repeat this layout once (and the status quo, if the cache
-      # predates the session) before reporting a problem
-      if (src$how %in% c("cache", "none", "unknown") && !isTRUE(S$cache_retry_done)) {
-        S$cache_retry_done <- TRUE
-        home <- Sys.getenv("USERPROFILE", Sys.getenv("HOME"))
-        new <- ls_discover_cache(S, depth = 8, budget_sec = 120,
-                                 extra_bases = c(home, dirname(dirname(S$cfg$model$console_path)), dirname(S$cfg$model$model_file)))
-        if (length(new)) {
-          old <- list.files(ls_ewe_cache_dirs(S$guids, new), recursive = TRUE, full.names = TRUE)
-          predates <- length(old) && any(file.mtime(old) < S$started_at)
-          ls_clear_ewe_cache(S$guids, new)
-          S$results$kind[S$results$run == job$run] <- "probe"
-          S$redo_cand <- list(cand = job$cand, kind = job$kind, of = job$run)
-          S$total_runs <- S$total_runs + 1
-          if (predates) {
-            S$results$kind[S$results$kind == "baseline_none"] <- "probe"
-            S$redo_status_quo <- TRUE
-            S$total_runs <- S$total_runs + 1
-          }
-          ls_alert(S, sprintf(paste("%s changed %d cells but every outcome was identical to the status quo: Ecospace was reusing",
-                                    "its cache at %s, which the solver did not know about. The solver cleared it, will clear it",
-                                    "before every run from now on, and repeats %s%s."),
-                              job$run, n_changed, paste(new, collapse = "; "),
-                              if (predates) "the status quo run and this layout" else "this layout",
-                              " (the identical run is not scored)"), key = "cache_found")
-          return(invisible())
-        }
-      }
-      ls_alert(S, sprintf("%s changed %d cells but every outcome is identical to the status quo. Why: %s",
-                          job$run, n_changed, ls_explain_identical(S, job, src)), key = "identical")
+      ls_alert(S, sprintf("%s changed %d cells but every outcome is identical to the status quo; Ecospace may not be reading the new maps.",
+                          job$run, length(job$cand$install) + length(job$cand$decom)), key = "identical")
     }
   }
+}
+
+# Change in every functional group's biomass and catch (mean of the last N years) for each finished
+# run, relative to the status quo; written as group_changes.csv at the end of a session
+ls_group_changes <- function(S) {
+  df <- S$results
+  if (is.null(df)) return(NULL)
+  sq <- df$run[df$kind == "baseline_none" & df$finished %in% TRUE][1]
+  others <- df$run[!df$kind %in% c("baseline_none", "probe", "sensitivity_baseline") & df$finished %in% TRUE]
+  if (is.na(sq) || !length(others)) return(NULL)
+  # A sensitivity run is compared with the status quo that has the same reef halo radius
+  sq_bases <- df$run[df$kind == "sensitivity_baseline" & df$finished %in% TRUE]
+  pair <- function(r) {
+    if (!identical(df$kind[df$run == r][1], "sensitivity")) return(sq)
+    b <- S$cands[[r]]$base_m
+    hit <- sq_bases[vapply(sq_bases, function(q) isTRUE(all.equal(S$cands[[q]]$halo_m, b)), logical(1))]
+    if (length(hit)) hit[1] else NA_character_
+  }
+  last_n <- max(1, round(ls_num(S$cfg$search$eval_last_n, 5)))
+  out <- list()
+  for (m in c("Annual_Average_Biomass", "Annual_Average_Catch")) {
+    rd <- function(run) {
+      d <- ls_read_ewe_csv(file.path(S$session_dir, run), m)
+      if (is.null(d)) return(NULL)
+      yr <- suppressWarnings(as.numeric(as.character(d[[1]])))
+      rows <- if (any(is.finite(yr))) which(yr >= max(yr, na.rm = TRUE) - (last_n - 1)) else nrow(d)
+      vapply(d[-1], function(v) mean(suppressWarnings(as.numeric(as.character(v)))[rows], na.rm = TRUE), numeric(1))
+    }
+    b <- rd(sq)
+    if (is.null(b)) next
+    res <- data.frame(measure = m, group = names(b), status_quo = unname(b), stringsAsFactors = FALSE)
+    for (q in sq_bases) { v <- rd(q); if (!is.null(v)) res[[q]] <- unname(v[res$group]) }
+    for (r in others) {
+      v <- rd(r); q <- pair(r)
+      if (is.null(v) || is.na(q)) next
+      base <- if (q == sq) res$status_quo else res[[q]]
+      res[[r]] <- unname(v[res$group])
+      res[[paste0(r, "_pct")]] <- ifelse(base > 0, 100 * (res[[r]] - base) / base, NA)
+    }
+    out[[m]] <- res
+  }
+  if (!length(out)) return(NULL)
+  do.call(rbind, out)
 }
 
 # Kill any running console, put pristine maps back and remove the lock
@@ -2031,7 +2026,12 @@ ls_close_session <- function(S, job = NULL) {
     dir.create(best_dir, showWarnings = FALSE)
     file.copy(list.files(best$map_dir, full.names = TRUE), best_dir, overwrite = TRUE)
     ls_log(S, sprintf("Best run: %s | score %.3f | cost %s", best$run, best$Composite_Score, ls_usd(best$total_cost)))
-    fq <- tryCatch(ls_write_cell_frequency(S, 10), error = function(e) NULL)
+    gc <- if (!isTRUE(S$cfg$search$dry_run)) tryCatch(ls_group_changes(S), error = function(e) NULL)
+    if (!is.null(gc)) {
+      write.csv(gc, file.path(S$session_dir, "group_changes.csv"), row.names = FALSE)
+      ls_log(S, "Change in every functional group's biomass and catch saved to group_changes.csv.")
+    }
+    fq <- if (!identical(S$cfg$strategy$type, "structure")) tryCatch(ls_write_cell_frequency(S, 10), error = function(e) NULL)
     if (!is.null(fq)) ls_log(S, sprintf("Cell frequency (top and bottom 10%%: %d of %d runs each) saved to Cell_Frequency.", fq$n_group, fq$n_runs))
 
     roi <- S$results[S$results$Best_ROI %in% TRUE, ]
@@ -2077,7 +2077,15 @@ ls_new_col      <- "#eb6834"
 ls_removed_col  <- "#d55181"
 ls_decom_ok_col <- "#8a8a8a"
 
-ls_plot_layout <- function(P, cand = NULL, main = "", show_eligible = TRUE) {
+# Longitude range shown on maps: the whole model area, or only Florida waters (east of the first
+# baseline_fill_cols columns)
+ls_map_xlim <- function(P, area = P$cfg$display$map_area %||% "all") {
+  if (!identical(area, "florida")) return(NULL)
+  e <- as.vector(ext(P$template))
+  c(e[1] + ls_num(P$cfg$layers$baseline_fill_cols, 19) * res(P$template)[1], e[2])
+}
+
+ls_plot_layout <- function(P, cand = NULL, main = "", show_eligible = TRUE, xlim = ls_map_xlim(P)) {
   e  <- as.vector(ext(P$template))
   dx <- (e[2] - e[1]) / P$nc
   dy <- (e[4] - e[3]) / P$nr
@@ -2094,10 +2102,11 @@ ls_plot_layout <- function(P, cand = NULL, main = "", show_eligible = TRUE) {
   op <- par(mar = c(3.4, 3, 2, 1), mgp = c(1.8, 0.5, 0))
   on.exit(par(op))
   # Shrink the plot region to the map's true shape (instead of asp, which pads with blank space)
-  ratio <- diff(e[3:4]) / (diff(e[1:2]) * cos(mean(e[3:4]) * pi / 180))
+  xr <- if (is.null(xlim)) e[1:2] else xlim
+  ratio <- diff(e[3:4]) / (diff(xr) * cos(mean(e[3:4]) * pi / 180))
   pin <- par("pin")
   par(pin = if (pin[1] * ratio <= pin[2]) c(pin[1], pin[1] * ratio) else c(pin[2] / ratio, pin[2]))
-  image(xs, ys, grid(bg), col = ls_bg_colors, breaks = c(0.5, 1.5, 2.5, 3.5),
+  image(xs, ys, grid(bg), col = ls_bg_colors, breaks = c(0.5, 1.5, 2.5, 3.5), xlim = xr,
         xlab = "Longitude", ylab = "Latitude", main = main, useRaster = TRUE, xaxs = "i", yaxs = "i")
   if (any(!is.na(cover))) {
     image(xs, ys, grid(cover), col = ls_cover_colors, breaks = ls_cover_breaks, add = TRUE, useRaster = TRUE)
@@ -2216,7 +2225,7 @@ ls_core_colors <- c(top = "#2a78d6", bottom = "#eb6834", both = "#5c5c5c")
 
 # One map of the cells used by at least `cutoff` percent of the top runs (blue), of the bottom runs
 # (orange) or of both (gray)
-ls_plot_frequency <- function(P, top, bottom, cutoff = 50, pct = 10, main = "") {
+ls_plot_frequency <- function(P, top, bottom, cutoff = 50, pct = 10, main = "", xlim = ls_map_xlim(P)) {
   e  <- as.vector(ext(P$template))
   xs <- seq(e[1], e[2], length.out = P$nc + 1)
   ys <- seq(e[3], e[4], length.out = P$nr + 1)
@@ -2226,10 +2235,11 @@ ls_plot_frequency <- function(P, top, bottom, cutoff = 50, pct = 10, main = "") 
 
   op <- par(mar = c(3.4, 3, 2.4, 1), mgp = c(1.8, 0.5, 0))
   on.exit(par(op))
-  ratio <- diff(e[3:4]) / (diff(e[1:2]) * cos(mean(e[3:4]) * pi / 180))
+  xr <- if (is.null(xlim)) e[1:2] else xlim
+  ratio <- diff(e[3:4]) / (diff(xr) * cos(mean(e[3:4]) * pi / 180))
   pin <- par("pin")
   par(pin = if (pin[1] * ratio <= pin[2]) c(pin[1], pin[1] * ratio) else c(pin[2] / ratio, pin[2]))
-  image(xs, ys, grid(ifelse(P$water, 2, 1)), col = ls_bg_colors[1:2], breaks = c(0.5, 1.5, 2.5),
+  image(xs, ys, grid(ifelse(P$water, 2, 1)), col = ls_bg_colors[1:2], breaks = c(0.5, 1.5, 2.5), xlim = xr,
         xlab = "Longitude", ylab = "Latitude", main = main, useRaster = TRUE, xaxs = "i", yaxs = "i")
   if (any(!is.na(cls))) image(xs, ys, grid(cls), col = ls_core_colors, breaks = c(0.5, 1.5, 2.5, 3.5), add = TRUE, useRaster = TRUE)
   n <- vapply(1:3, function(k) sum(cls == k, na.rm = TRUE), numeric(1))
