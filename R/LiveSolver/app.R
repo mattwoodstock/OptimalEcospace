@@ -209,10 +209,13 @@ ui <- page_navbar(
             radioButtons("st_halo", "Halo", c("Footprint plus a fixed halo" = "fixed",
                                                "Module rule: halo grows with each neighbouring reef cell" = "rule")),
             num("st_halo_m", "Halo radius (m)", defaults$structure$halo_m, min = 0, step = 50),
-            checkboxInput("st_sens", "Sensitivity: also run other halo radii and the other halo option", isTRUE(defaults$structure$sensitivity)),
+            checkboxInput("st_sens", "Sensitivity runs at other halo radii", isTRUE(defaults$structure$sensitivity)),
             conditionalPanel("input.st_sens",
               textInput("st_radii", "Sensitivity halo radii (m, comma-separated)",
-                        paste(defaults$structure$sensitivity_radii, collapse = ", "))))
+                        paste(defaults$structure$sensitivity_radii, collapse = ", ")),
+              checkboxInput("st_all", "Existing reefs take the same radius (each radius gets its own status quo)",
+                            !identical(defaults$structure$sensitivity_all_reefs, FALSE)),
+              checkboxInput("st_rule", "Also run the module halo rule", isTRUE(defaults$structure$sensitivity_rule))))
         ),
 
         accordion_panel("Installation: reef modules",
@@ -653,6 +656,7 @@ server <- function(input, output, session) {
                        cost_usd = nv("st_cost", defaults$structure$cost_usd), halo = input$st_halo %||% "fixed",
                        halo_m = nv("st_halo_m", defaults$structure$halo_m), sensitivity = isTRUE(input$st_sens),
                        sensitivity_radii = suppressWarnings(as.numeric(strsplit(input$st_radii %||% "", "[,; ]+")[[1]])),
+                       sensitivity_all_reefs = !identical(input$st_all, FALSE), sensitivity_rule = isTRUE(input$st_rule),
                        note = defaults$structure$note),
       install = list(
         budget = nv("inst_budget", defaults$install$budget), budget_min = nv("inst_budget_min", NA),
@@ -710,6 +714,8 @@ server <- function(input, output, session) {
     updateRadioButtons(session, "st_halo", selected = sp$halo %||% "fixed")
     updateCheckboxInput(session, "st_sens", value = isTRUE(sp$sensitivity))
     updateTextInput(session, "st_radii", value = paste(unlist(sp$sensitivity_radii), collapse = ", "))
+    updateCheckboxInput(session, "st_all", value = !identical(sp$sensitivity_all_reefs, FALSE))
+    updateCheckboxInput(session, "st_rule", value = isTRUE(sp$sensitivity_rule))
   }
   observeEvent(input$st_preset, {
     sp <- ls_structure_presets()[[input$st_preset]]
@@ -986,7 +992,8 @@ server <- function(input, output, session) {
     df <- results_view()
     req(df, any(is.finite(df$Composite_Score)))
     par(mar = c(4, 4, 1, 1))
-    cols <- c(probe = "#b5b5b5", baseline_none = "#6b6b6b", random = "#2a78d6", evolutionary = "#eb6834")
+    cols <- c(probe = "#b5b5b5", baseline_none = "#6b6b6b", random = "#2a78d6", evolutionary = "#eb6834",
+              sensitivity_baseline = "#c5b0d5", sensitivity = "#9467bd")
     plot(df$iteration, df$Composite_Score, pch = 19, col = cols[df$kind], xlab = "Run", ylab = "Composite score")
     abline(h = 0, col = "gray50", lty = 2)   # status quo level
     sc <- df$Composite_Score; sc[is.na(sc)] <- -Inf

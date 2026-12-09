@@ -86,7 +86,7 @@ ssm_cell_zoom <- function(P, cell, spec, radii, covers = NULL, main = "") {
   }
   hull <- ssm_buffer(spec$length_m, spec$beam_m, 0)
   polygon((hull[, 1] + cx) / 1000, (hull[, 2] + cy) / 1000, col = "black", border = "black")
-  lab <- sprintf("%g m%s", rs, if (is.null(covers)) "" else sprintf(" (cell cover %s)", covers[as.character(rs)]))
+  lab <- sprintf("%s m%s", format(rs, big.mark = ","), if (is.null(covers)) "" else sprintf(" (cell cover %s)", covers[as.character(rs)]))
   legend("topright", c(sprintf("Hull %g x %g m", spec$length_m, spec$beam_m), lab),
          fill = c("black", adjustcolor(pal[seq_along(rs)], alpha.f = 0.3)), border = c("black", pal[seq_along(rs)]),
          cex = 0.7, bg = "white", box.col = "gray70", title = "Halo radius", title.cex = 0.7)
@@ -95,21 +95,26 @@ ssm_cell_zoom <- function(P, cell, spec, radii, covers = NULL, main = "") {
 }
 
 # Figure: (a) Florida waters with structure cover and the structure; (b) its cell with the halo radii
-ssm_structure_figure <- function(P, spec, bathy, files, radii = c(unlist(spec$sensitivity_radii), spec$halo_m)) {
+# problem_for(r): the model problem with every existing reef at halo radius r (cell cover in panel b
+# is shown against the status quo with the same radius)
+ssm_structure_figure <- function(P, spec, bathy, files, radii = c(unlist(spec$sensitivity_radii), spec$halo_m),
+                                 problem_for = function(r) P) {
   e <- as.vector(terra::ext(P$template))
   xlim <- ls_map_xlim(P, "florida"); ylim <- e[3:4]
   cand <- ls_structure_candidate(P, spec)
   cell <- cand$install
   rs <- sort(unique(radii[radii > 0]))
-  covers <- setNames(vapply(rs, function(r) ls_pct(ls_structure_candidate(P, spec, "fixed", r)$layers$structure[cell]), ""),
-                     as.character(rs))
+  covers <- setNames(vapply(rs, function(r) {
+    Pr <- problem_for(r)
+    sprintf("%s -> %s", ls_pct(Pr$struct0[cell]), ls_pct(ls_structure_candidate(Pr, spec, "fixed", r)$layers$structure[cell]))
+  }, ""), as.character(rs))
   for (f in files) {
     png(f, 2200, 950, res = 170)
     layout(matrix(1:2, 1), widths = c(1.65, 1))
     par(mar = c(4.5, 4.5, 2.5, 1))
     ssm_region_map(bathy, P, P$struct0, xlim, ylim, spec, sprintf("(a) Existing artificial structure and the %s", spec$name))
     par(mar = c(5, 4.5, 2.5, 1))
-    ssm_cell_zoom(P, cell, spec, rs, covers, sprintf("(b) Its model cell (status quo cover %s)", ls_pct(P$struct0[cell])))
+    ssm_cell_zoom(P, cell, spec, rs, covers, "(b) Its model cell and halo radii")
     dev.off()
   }
   invisible(covers)

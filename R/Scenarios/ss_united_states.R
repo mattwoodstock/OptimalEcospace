@@ -5,8 +5,9 @@
 ### the Live Solver engine and compares them:      ###
 ###  1. status quo (existing reefs only)           ###
 ###  2. SS United States wreck, 500 m halo         ###
-###  3. sensitivity: halo radii from the literature###
-###     (0, 30, 80 m) and the module halo rule     ###
+###  3. sensitivity: halo radii of 5, 30 and       ###
+###     1,000 m (one sense each), every reef at    ###
+###     that radius, each with its own status quo  ###
 ###                                               ###
 ### Usage (from the repository root):              ###
 ###   Rscript R/Scenarios/ss_united_states.R       ###
@@ -27,9 +28,10 @@ setwd(old_wd)
 source(file.path(repo_root, "R", "Scenarios", "marmap_maps.R"))
 
 # The wreck: the Live Solver's "SS United States" preset (strategy "Add a specific structure").
-# Runs the status quo, the wreck with its own footprint plus a 500 m halo (Scenario 2) and, as
-# sensitivity runs, halo radii from the literature (0, 30 and 80 m; see ls_structure_presets) and the
-# module halo rule (halo grows with each neighbouring reef cell).
+# Runs the status quo and the wreck with its footprint plus a 500 m halo (Scenario 2), then for each
+# sensitivity radius (5, 30 and 1,000 m: the range at which fish perceive a structure by hearing
+# through particle motion, sight and hearing through sound pressure; see ls_structure_presets) a
+# status quo with every reef at that radius and the wreck at that radius.
 cfg <- ls_default_config(repo_root)
 if (length(args)) cfg$model$console_path <- normalizePath(args[1], winslash = "/", mustWork = TRUE)
 if (!file.exists(cfg$model$console_path)) stop("Ecospace console not found: ", cfg$model$console_path)
@@ -41,8 +43,15 @@ wreck <- cfg$structure
 
 S <- ls_run_session(cfg, repo_root)     # restores the Inputs maps when it ends, even after an error
 P <- S$P
-runs <- lapply(S$results$run, function(r) list(run = r, cand = S$cands[[r]]))
+runs <- lapply(S$results$run, function(r) list(run = r, kind = S$results$kind[S$results$run == r], cand = S$cands[[r]]))
 cell <- runs[[2]]$cand$install
+# Each wreck run is compared with the status quo whose reefs have the same halo radius
+sq_of <- function(r) {
+  if (!identical(r$kind, "sensitivity")) return(runs[[1]]$run)
+  hit <- Filter(function(q) identical(q$kind, "sensitivity_baseline") && isTRUE(all.equal(q$cand$halo_m, r$cand$base_m)), runs)
+  if (length(hit)) hit[[1]]$run else NA_character_
+}
+wreck_runs <- Filter(function(r) r$kind %in% c("random", "sensitivity"), runs)
 
 # Results ----
 out <- S$session_dir
@@ -59,11 +68,12 @@ compare <- function(pattern) {
   if (is.null(base)) return(NULL)
   rows <- which(base$Year >= max(base$Year, na.rm = TRUE) - (last_n - 1))
   res <- data.frame(group = names(base)[-1], status_quo = colMeans(base[rows, -1, drop = FALSE], na.rm = TRUE))
-  for (r in runs[-1]) {
-    d <- read_all(r$run, pattern)
+  for (r in wreck_runs) {
+    d <- read_all(r$run, pattern); q <- read_all(sq_of(r), pattern)
     v <- colMeans(d[rows, -1, drop = FALSE], na.rm = TRUE)
+    b0 <- colMeans(q[rows, -1, drop = FALSE], na.rm = TRUE)
     res[[r$run]] <- v
-    res[[paste0(r$run, "_pct")]] <- ifelse(res$status_quo > 0, 100 * (v - res$status_quo) / res$status_quo, NA)
+    res[[paste0(r$run, "_pct")]] <- ifelse(b0 > 0, 100 * (v - b0) / b0, NA)
   }
   res$measure <- pattern
   res
@@ -77,7 +87,8 @@ png_both <- function(name, w, h, expr) {
   for (f in c(file.path(out, name), file.path(figs, name))) { png(f, w, h, res = 150); expr(); dev.off() }
 }
 # Figure 1: marmap bathymetry (1 arc-minute), Florida waters, and the wreck's cell with its halo radii
-ssm_structure_figure(P, wreck, ssm_load_bathy(repo_root), c(file.path(out, "ssus_map.png"), file.path(figs, "ssus_map.png")))
+ssm_structure_figure(P, wreck, ssm_load_bathy(repo_root), c(file.path(out, "ssus_map.png"), file.path(figs, "ssus_map.png")),
+                     problem_for = function(r) ls_structure_problem(S, r))
 # Metrics for every run (mean of the last N years, % change vs the status quo): biomass and catch of
 # each federally managed reef fish (all life stages) and their totals, fishery revenue, and the
 # biodiversity of the whole community's biomass (Shannon H', Pielou evenness J', Simpson 1 - sum p^2)
@@ -101,12 +112,13 @@ metrics <- function(run) {
     "Shannon diversity (H')" = H, "Evenness (Pielou J')" = H / log(length(p)), "Simpson diversity (1 - D)" = 1 - sum(p^2))
 }
 M <- sapply(runs, function(r) metrics(r$run)); colnames(M) <- vapply(runs, `[[`, "", "run")
-pctM <- 100 * (M[, -1, drop = FALSE] - M[, 1]) / M[, 1]
+pctM <- sapply(wreck_runs, function(r) 100 * (M[, r$run] - M[, sq_of(r)]) / M[, sq_of(r)])
+colnames(pctM) <- vapply(wreck_runs, `[[`, "", "run")
 pctM[!is.finite(pctM)] <- NA
 write.csv(data.frame(metric = rownames(M), M, pctM, check.names = FALSE, row.names = NULL),
           file.path(out, "ssus_metrics.csv"), row.names = FALSE)
 run_label <- function(r) if (identical(r$cand$halo, "rule")) "Module\nrule" else paste0(format(r$cand$halo_m, big.mark = ","), " m")
-ws <- runs[-1]
+ws <- wreck_runs
 ord <- order(vapply(ws, function(r) if (identical(r$cand$halo, "rule")) Inf else ls_num(r$cand$halo_m), numeric(1)))
 
 # Figure 2: change in biomass of every functional group (Scenario 2); federally managed reef fish marked
@@ -147,7 +159,10 @@ png_both("ssus_metrics.png", 1500, 1500, function() {
   abline(h = c(8.5, 16.5, 19.5), col = "gray40", lwd = 1)
   mtext("Halo radius around the wreck", side = 3, line = 2.6, cex = 0.85)
 })
-cat(sprintf("\nWreck cell %d: reef cover %.3f (status quo) ->", cell, P$struct0[cell]),
-    paste(vapply(runs[-1], function(r) sprintf("%s %.3f", if (identical(r$cand$halo, "rule")) "module rule" else
-      paste0(r$cand$halo_m, " m"), r$cand$layers$structure[cell]), ""), collapse = "; "), "\n")
+cat("\nWreck cell", cell, "reef cover (status quo with the same reef halo -> with the wreck):",
+    paste(vapply(wreck_runs, function(r) {
+      q <- Filter(function(x) x$run == sq_of(r), runs)[[1]]
+      sprintf("%s %.3f -> %.3f", if (identical(r$cand$halo, "rule")) "module rule" else paste0(r$cand$halo_m, " m"),
+              if (is.null(q$cand$layers)) P$struct0[cell] else q$cand$layers$structure[cell], r$cand$layers$structure[cell])
+    }, ""), collapse = "; "), "\n")
 cat("Results in", out, "\nFigures in", figs, "\n")

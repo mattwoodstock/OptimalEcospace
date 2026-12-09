@@ -287,19 +287,22 @@ ls_template_run_settings <- function(template) {
 # Strategy "structure": a single large structure at a known position, treated as one unit with its
 # own footprint and relief. halo = "fixed": the structure's footprint plus a fixed halo of halo_m
 # (area = length x beam + 2 (length + beam) halo + pi halo^2); "rule": the module rule (halo grows
-# with every neighbouring reef cell). sensitivity = TRUE also runs each fixed radius in
-# sensitivity_radii and the other halo option.
+# with every neighbouring reef cell). sensitivity = TRUE also runs each radius in sensitivity_radii;
+# with sensitivity_all_reefs every existing reef gets that radius too, in a status quo of its own,
+# and the structure is compared with it. sensitivity_rule adds a run with the module rule.
 ls_structure_presets <- function() {
   list(
     "SS United States" = list(
       name = "SS United States", lat = 30 + 7.148 / 60, lon = -(86 + 46.755 / 60),
       length_m = 302, beam_m = 31, relief_m = 37, cost_usd = 10.1e6, halo = "fixed", halo_m = 500,
-      # Sensitivity radii from the literature: 0 m = the hull alone; 30 m = fish density and foraging
-      # halo around large Gulf artificial reefs (density 16-fold lower at 30 m, Boswell et al. 2010;
-      # soft-sediment halo ~30-40 m, Reeds et al. 2018); 80 m = red snapper mean distance from reefs
-      # + 1 SD (34.5 +/- 44.0 m, Williams-Grove & Szedlmayer 2016). 500 m = the radius used for every
-      # existing reef in the status quo.
-      sensitivity = TRUE, sensitivity_radii = c(0, 30, 80),
+      # Halo = how far fish perceive the structure. Fish use several senses to find prey and habitat,
+      # so the main run uses 500 m (the radius of every existing reef) and the sensitivity runs use
+      # one sense each: 5 m = hearing through particle motion, which falls below what most fish
+      # sense within a few metres of a reef (Kaplan & Mooney 2016); 30 m = sight (fish density
+      # 16-fold lower 30 m from a large Gulf artificial reef, Boswell et al. 2010); 1000 m = hearing
+      # through sound pressure (reef choruses detectable hundreds to thousands of metres away).
+      sensitivity = TRUE, sensitivity_radii = c(5, 30, 1000), sensitivity_all_reefs = TRUE,
+      sensitivity_rule = FALSE,
       note = paste("Ocean liner (1952), scuttled by Okaloosa County, FL, on 11 Nov 2026 about 22 nmi SW of Destin",
                    "in ~55 m, sitting upright with its upper decks ~18 m below the surface. Position: proposed",
                    "deployment site (the as-built survey may differ slightly)."))
@@ -335,20 +338,40 @@ ls_structure_candidate <- function(P, spec, halo = spec$halo %||% "fixed", radiu
        halo = if (identical(halo, "rule")) "rule" else "fixed", halo_m = ls_num(radius, 500))
 }
 
-# The structure runs of a session: the main option, then (sensitivity) each other fixed radius and the
-# other halo option; suffix names the run
-ls_structure_variants <- function(spec) {
+# The runs of a "structure" session after the status quo: the structure with its main halo, then per
+# sensitivity radius r a status quo with every existing reef at r (sensitivity_all_reefs) and the
+# structure at r, and (sensitivity_rule) the structure with the module rule. base = the halo radius
+# of the existing reefs the run uses.
+ls_structure_plan <- function(spec) {
   main_rule <- identical(spec$halo, "rule")
   r0 <- ls_num(spec$halo_m, 500)
-  v <- list(list(halo = if (main_rule) "rule" else "fixed", radius = r0, suffix = ""))
+  plan <- list(list(role = "structure", halo = if (main_rule) "rule" else "fixed", radius = r0, base = r0, suffix = ""))
   if (isTRUE(spec$sensitivity)) {
     radii <- suppressWarnings(as.numeric(unlist(spec$sensitivity_radii)))
     radii <- sort(unique(radii[is.finite(radii) & radii >= 0]))
-    if (!main_rule) radii <- setdiff(radii, r0) else radii <- unique(c(r0, radii))
-    for (r in radii) v[[length(v) + 1]] <- list(halo = "fixed", radius = r, suffix = sprintf("_halo_%gm", r))
-    if (!main_rule) v[[length(v) + 1]] <- list(halo = "rule", radius = r0, suffix = "_module_rule_halo")
+    if (!main_rule) radii <- setdiff(radii, r0)
+    all_reefs <- !identical(spec$sensitivity_all_reefs, FALSE)
+    for (r in radii) {
+      if (all_reefs) plan[[length(plan) + 1]] <- list(role = "status_quo", radius = r, base = r, suffix = sprintf("_Status_Quo_halo_%gm", r))
+      plan[[length(plan) + 1]] <- list(role = "structure", halo = "fixed", radius = r, base = if (all_reefs) r else r0,
+                                       suffix = sprintf("_halo_%gm", r))
+    }
+    if (isTRUE(spec$sensitivity_rule) && !main_rule)
+      plan[[length(plan) + 1]] <- list(role = "structure", halo = "rule", radius = r0, base = r0, suffix = "_module_rule_halo")
   }
-  v
+  plan
+}
+
+# The problem with every existing reef at halo radius r (the session's own when r is its radius)
+ls_structure_problem <- function(S, r) {
+  if (isTRUE(all.equal(ls_num(r), ls_num(S$cfg$install$halo_base_m, 500)))) return(S$P)
+  key <- as.character(r)
+  if (is.null(S$P_by_radius)) S$P_by_radius <- list()
+  if (is.null(S$P_by_radius[[key]])) {
+    cfg <- S$cfg; cfg$install$halo_base_m <- r
+    S$P_by_radius[[key]] <- ls_build_problem(cfg, NULL, recover = FALSE)
+  }
+  S$P_by_radius[[key]]
 }
 
 ls_default_config <- function(repo_root) {
@@ -535,6 +558,12 @@ ls_halo_cover <- function(lon, lat, template, halo_m = 500, sub = 10) {
     lat_rad <- (y0 + y * cs) * pi / 180
     m_lat <- 111132.954 - 559.822 * cos(2 * lat_rad) + 1.175 * cos(4 * lat_rad)
     m_lon <- 111412.84 * cos(lat_rad) - 93.5 * cos(3 * lat_rad)
+    # Halos smaller than a few sub-grid steps cannot be resolved on it; they rarely overlap, so the
+    # cover is the Poisson union of n discs of radius halo_m
+    if (halo_m < 5 * sub) {
+      cov[y + 1, x + 1] <- 1 - exp(-length(j) * pi * halo_m^2 / (cs * m_lon * cs * m_lat))
+      next
+    }
     gw <- ceiling(cs * m_lon / sub) + 1; gh <- ceiling(cs * m_lat / sub) + 1
     hit <- matrix(FALSE, gh, gw)
     r <- halo_m / sub
@@ -790,7 +819,10 @@ ls_build_problem <- function(cfg, session_dir = NULL, recover = TRUE) {
   if (!is.na(baseline_csv)) {
     excl_f <- pristine_file(file.path(inputs_dir, I$exclusions_file %||% "exclusions.asc"))
     fill_f <- pristine_file(file.path(inputs_dir, L$baseline_fill_map %||% "structures_init.asc"))
-    zone_f <- pristine_file(file.path(inputs_dir, L$baseline_zone_map %||% "structures_supplement_cover.asc"))
+    zone_base <- L$baseline_zone_map %||% "structures_supplement_cover.asc"
+    zone_r <- sub("\\.asc$", sprintf("_%gm.asc", ls_num(I$halo_base_m, 500)), zone_base)   # cover for this halo radius
+    zone_f <- pristine_file(file.path(inputs_dir, zone_r))
+    if (!file.exists(zone_f)) zone_f <- pristine_file(file.path(inputs_dir, zone_base))
     struct0 <- ls_reef_baseline(baseline_csv, template, ls_num(I$halo_base_m, 500),
                                 if (file.exists(fill_f)) fill_f else NA_character_,
                                 ls_num(L$baseline_fill_cols, 19),
@@ -919,12 +951,13 @@ ls_problem_summary <- function(P) {
   extra <- tryCatch({
     fx <- ls_structure_candidate(P, sp, "fixed"); ru <- ls_structure_candidate(P, sp, "rule")
     cell <- fx$install; rc <- terra::rowColFromCell(P$template, cell)
-    vs <- ls_structure_variants(sp)
-    covers <- vapply(vs, function(v) sprintf("%s %s", if (v$halo == "rule") "module rule" else sprintf("%g m", v$radius),
-                                            ls_pct(ls_structure_candidate(P, sp, v$halo, v$radius)$layers$structure[cell])), "")
+    plan <- Filter(function(v) v$role == "structure", ls_structure_plan(sp))
+    sens <- vapply(plan[-1], function(v) if (v$halo == "rule") "module rule" else sprintf("%g m", v$radius), "")
     c(sprintf("%s: %.0f x %.0f m, %.0f m relief, %s", sp$name, ls_num(sp$length_m), ls_num(sp$beam_m), ls_num(sp$relief_m), ls_usd(ls_num(sp$cost_usd, 0))),
       sprintf("cell %d (row %d, column %d), depth %.0f m", cell, rc[1], rc[2], P$depth[cell]),
-      sprintf("%s (status quo) -> %s", ls_pct(P$struct0[cell]), paste(covers, collapse = "; ")))
+      sprintf("%s (status quo) -> %s (%s m halo)%s", ls_pct(P$struct0[cell]), ls_pct(fx$layers$structure[cell]), ls_num(sp$halo_m, 500),
+              if (length(sens)) sprintf("; sensitivity runs: %s%s", paste(sens, collapse = ", "),
+                                        if (!identical(sp$sensitivity_all_reefs, FALSE)) ", each with every reef at that radius" else "") else ""))
   }, error = function(e) c(sp$name %||% "structure", conditionMessage(e), "-"))
   rbind(out, data.frame(item = c("Structure", "Position on the grid", "Reef cover in its cell"), value = extra, stringsAsFactors = FALSE))
 }
@@ -1395,7 +1428,8 @@ ls_strip_scores <- function(df) {
 # with weight > 0. Absolute gains are converted to pounds (whole model area) and dollars.
 ls_score <- function(df, objectives, area_km2 = 1, econ = ls_default_econ(), roi_objective = "RS_Catch",
                      revenue_objective = "Total_Revenue") {
-  ok <- df$finished %in% TRUE & df$kind != "probe"   # a probe run read the wrong maps; never scored
+  # A probe run read the wrong maps; sensitivity runs have a status quo of their own (group_changes.csv)
+  ok <- df$finished %in% TRUE & !df$kind %in% c("probe", "sensitivity", "sensitivity_baseline")
   df$Composite_Score <- NA_real_
   df$Pareto <- FALSE
   df$Cost_Frontier <- FALSE
@@ -1504,7 +1538,7 @@ ls_new_session <- function(cfg, repo_root) {
   ls_save_config(cfg, file.path(S$session_dir, "solver_config.json"))
   if (!isTRUE(cfg$search$dry_run)) ls_save_settings(repo_root, cfg)
 
-  S$total_runs <- if (identical(cfg$strategy$type, "structure")) 1 + length(ls_structure_variants(cfg$structure)) else
+  S$total_runs <- if (identical(cfg$strategy$type, "structure")) 1 + length(ls_structure_plan(cfg$structure)) else
     round(ls_num(cfg$search$iterations, 100)) + 1                   # + the status quo run
   S$i       <- 0
   S$results <- NULL
@@ -1647,11 +1681,24 @@ ls_next_job <- function(S) {
   cand <- NULL
   if (identical(cfg$strategy$type, "structure") && kind != "baseline_none") {
     sp <- cfg$structure
-    vs <- ls_structure_variants(sp)
+    plan <- ls_structure_plan(sp)
     S$structure_k <- (S$structure_k %||% 0) + 1
-    v <- vs[[min(length(vs), S$structure_k)]]
-    cand <- ls_structure_candidate(S$P, sp, v$halo, v$radius)
-    run_name <- sprintf("Run_%04d_%s%s", idx, gsub("[^A-Za-z0-9]+", "_", sp$name %||% "Structure"), v$suffix)
+    v <- plan[[min(length(plan), S$structure_k)]]
+    Pb <- ls_structure_problem(S, v$base)
+    sens <- !isTRUE(all.equal(v$base, ls_num(cfg$install$halo_base_m, 500)))
+    if (v$role == "status_quo") {
+      cand <- list(kind = "sensitivity_baseline", install = integer(0), modules = numeric(0), decom = integer(0),
+                   install_cost = 0, decom_cost = 0, budget_drawn = 0, feasible = TRUE, note = "", halo_m = v$base,
+                   layers = ls_apply_candidate(Pb, list(install = integer(0), modules = numeric(0), decom = integer(0))))
+      kind <- "sensitivity_baseline"
+      run_name <- sprintf("Run_%04d%s", idx, v$suffix)
+    } else {
+      cand <- ls_structure_candidate(Pb, sp, v$halo, v$radius)
+      cand$base_m <- v$base
+      if (sens) kind <- "sensitivity"
+      run_name <- sprintf("Run_%04d_%s%s", idx, gsub("[^A-Za-z0-9]+", "_", sp$name %||% "Structure"), v$suffix)
+    }
+    cand$kind <- kind
     S$cands[[run_name]] <- cand
     return(list(idx = idx, run = run_name, kind = kind, cand = cand,
                 run_dir = file.path(S$session_dir, run_name), started = Sys.time()))
@@ -1911,7 +1958,7 @@ ls_check_run <- function(S, job, obj) {
   }
   sq <- S$results[S$results$kind == "baseline_none" & S$results$finished %in% TRUE & S$results$run != job$run, , drop = FALSE]
   changed <- length(job$cand$install) + length(job$cand$decom) > 0
-  if (job$kind != "baseline_none" && changed && nrow(sq)) {
+  if (job$kind %in% c("random", "evolutionary") && changed && nrow(sq)) {
     same <- vapply(names(obj), function(n) isTRUE(all.equal(as.numeric(obj[[n]]), as.numeric(sq[[n]][1]), tolerance = 0)), logical(1))
     if (all(same)) {
       ls_alert(S, sprintf("%s changed %d cells but every outcome is identical to the status quo; Ecospace may not be reading the new maps.",
@@ -1926,8 +1973,16 @@ ls_group_changes <- function(S) {
   df <- S$results
   if (is.null(df)) return(NULL)
   sq <- df$run[df$kind == "baseline_none" & df$finished %in% TRUE][1]
-  others <- df$run[df$kind != "baseline_none" & df$kind != "probe" & df$finished %in% TRUE]
+  others <- df$run[!df$kind %in% c("baseline_none", "probe", "sensitivity_baseline") & df$finished %in% TRUE]
   if (is.na(sq) || !length(others)) return(NULL)
+  # A sensitivity run is compared with the status quo that has the same reef halo radius
+  sq_bases <- df$run[df$kind == "sensitivity_baseline" & df$finished %in% TRUE]
+  pair <- function(r) {
+    if (!identical(df$kind[df$run == r][1], "sensitivity")) return(sq)
+    b <- S$cands[[r]]$base_m
+    hit <- sq_bases[vapply(sq_bases, function(q) isTRUE(all.equal(S$cands[[q]]$halo_m, b)), logical(1))]
+    if (length(hit)) hit[1] else NA_character_
+  }
   last_n <- max(1, round(ls_num(S$cfg$search$eval_last_n, 5)))
   out <- list()
   for (m in c("Annual_Average_Biomass", "Annual_Average_Catch")) {
@@ -1941,11 +1996,13 @@ ls_group_changes <- function(S) {
     b <- rd(sq)
     if (is.null(b)) next
     res <- data.frame(measure = m, group = names(b), status_quo = unname(b), stringsAsFactors = FALSE)
+    for (q in sq_bases) { v <- rd(q); if (!is.null(v)) res[[q]] <- unname(v[res$group]) }
     for (r in others) {
-      v <- rd(r)
-      if (is.null(v)) next
+      v <- rd(r); q <- pair(r)
+      if (is.null(v) || is.na(q)) next
+      base <- if (q == sq) res$status_quo else res[[q]]
       res[[r]] <- unname(v[res$group])
-      res[[paste0(r, "_pct")]] <- ifelse(res$status_quo > 0, 100 * (res[[r]] - res$status_quo) / res$status_quo, NA)
+      res[[paste0(r, "_pct")]] <- ifelse(base > 0, 100 * (res[[r]] - base) / base, NA)
     }
     out[[m]] <- res
   }

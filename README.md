@@ -58,22 +58,20 @@ To start it, download **[OptimalEcospace-LiveSolver.zip](https://github.com/matt
 
 ## Scenario: the SS United States
 
-The ocean liner SS United States (1952; 302 m long, 31 m beam) was scuttled by Okaloosa County, Florida, on 11 November 2026, about 22 nmi southwest of Destin. It sits upright in about 55 m of water, with its upper decks about 18 m below the surface, and is now the largest artificial reef in the world. The Live Solver's **Add a specific structure** strategy has it as a preset. The wreck is one structure with its own footprint, and its influence on the habitat map is a halo around that footprint. How far the influence reaches is the main uncertainty, so a session runs:
+The ocean liner SS United States (1952; 302 m long, 31 m beam) was scuttled by Okaloosa County, Florida, on 11 November 2026, about 22 nmi southwest of Destin. It sits upright in about 55 m of water, with its upper decks about 18 m below the surface, and is now the largest artificial reef in the world. The Live Solver's **Add a specific structure** strategy has it as a preset. The wreck is one structure with its own footprint, and its influence on the habitat map is a halo around the footprint: the distance at which fish perceive the structure. Fish use several senses to find prey and habitat, so the main run uses a 500 m halo, the radius of every existing reef in the model. Each sensitivity run uses the range of one sense, applied to every reef: a status quo with all existing reefs at that radius, then the wreck at the same radius, compared with that status quo.
 
-| Run | Halo around the hull | Basis | Reef cover in the wreck's cell |
+| Run | Halo (wreck and every existing reef) | Sense and source | Reef cover in the wreck's cell: status quo -> with the wreck |
 |---|---|---|---|
-| Status quo | – | – | 35.6% |
-| Scenario 2 | 500 m | radius used for every existing reef in the model | 40.2% |
-| Sensitivity | 0 m | hull footprint only | 35.6% |
-| Sensitivity | 30 m | fish density and foraging halo around large Gulf artificial reefs (Boswell et al. 2010; Reeds et al. 2018) | 35.7% |
-| Sensitivity | 80 m | red snapper mean distance from reefs + 1 SD (Williams-Grove & Szedlmayer 2016) | 35.9% |
-| Sensitivity | module rule (3.5 km here) | upper bound: halo grows with each neighbouring reef cell | 95.2% |
+| Scenario 2 | 500 m | several senses combined (the model's reef radius) | 35.6% -> 40.2% |
+| Sensitivity | 5 m | hearing via particle motion: below what most fish sense within a few metres of a reef (Kaplan & Mooney 2016) | 0.004% -> 0.09% |
+| Sensitivity | 30 m | sight: fish density 16-fold lower 30 m from a large Gulf artificial reef (Boswell et al. 2010) | 0.15% -> 0.36% |
+| Sensitivity | 1,000 m | hearing via sound pressure: reef choruses detectable hundreds to thousands of metres away | 81.0% -> 85.2% |
 
-Outcomes cover more than red snapper. Each run reports the biomass and catch of the eight federally managed reef fish (greater amberjack, gag, red grouper, red snapper, gray snapper, lane snapper, gray triggerfish, vermilion snapper), fishery revenue, the change in every functional group, and community biodiversity (Shannon H′, Pielou evenness, Simpson 1 − D). Run all six with `Rscript R/Scenarios/ss_united_states.R`. The results tables and figures go to `Outputs/NGoM/` and `docs/figures/`, and will be added here once the model has been run with the Ecospace console.
+Outcomes cover more than red snapper. Each run reports the biomass and catch of the eight federally managed reef fish (greater amberjack, gag, red grouper, red snapper, gray snapper, lane snapper, gray triggerfish, vermilion snapper), fishery revenue, the change in every functional group, and community biodiversity (Shannon H′, Pielou evenness, Simpson 1 − D). Run all eight with `Rscript R/Scenarios/ss_united_states.R`. The results tables and figures go to `Outputs/NGoM/` and `docs/figures/`, and will be added here once the model has been run with the Ecospace console.
 
 <p align="center">
   <img src="./docs/figures/ssus_map.png" width="95%" alt="SS United States location and halo radii"><br>
-  <i><b>Figure 6.</b> (a) The SS United States among the existing artificial structures off northwest Florida, on 1 arc-minute NOAA bathymetry (marmap; isobaths at 20, 50, 100 and 200 m). (b) Its 4.2 km model cell with the hull drawn to scale and the 30, 80 and 500 m halos used in the sensitivity runs. Position: the county's proposed deployment site, 30°07.148′ N, 86°46.755′ W.</i>
+  <i><b>Figure 6.</b> (a) The SS United States among the existing artificial structures off northwest Florida, on 1 arc-minute NOAA bathymetry (marmap; isobaths at 20, 50, 100 and 200 m). (b) Its model cell with the hull drawn to scale and the 5, 30, 500 and 1,000 m halos, with the cell's reef cover under each (status quo at that radius -> with the wreck). Position: the county's proposed deployment site, 30°07.148′ N, 86°46.755′ W.</i>
 </p>
 
 <p align="center">

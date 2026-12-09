@@ -53,6 +53,9 @@ for (reg in list.dirs(file.path(repo_root, "Inputs"), full.names = FALSE, recurs
                                                         defaults$install$exclusions_file,
                                                         defaults$layers$baseline_fill_map,
                                                         defaults$layers$baseline_zone_map)))
+  # Supplementary structure cover, one map per halo radius
+  if (!is.null(pdir)) maps <- c(maps, list.files(pdir, paste0("^", sub("\\.asc$", "", defaults$layers$baseline_zone_map), ".*\\.asc$"),
+                                                 full.names = TRUE))
   maps <- maps[file.exists(maps)]
   files <- c(files, model_rel, rel(info$stconfig), rel(info$cmd_template), vapply(maps, rel, ""))
 }

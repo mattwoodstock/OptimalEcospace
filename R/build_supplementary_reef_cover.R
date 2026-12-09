@@ -37,17 +37,22 @@ fill_cols <- ls_num(cfg$layers$baseline_fill_cols, 19)
 st <- as.data.frame(readxl::read_excel(xlsx, sheet = "Station"))
 art <- st[st$HABITAT %in% c("Artificial Structure", "Artificial Reef") & !is.na(st$X) & !is.na(st$Y), c("X", "Y")]
 art <- unique(round(art, 5))
-cov <- ls_halo_cover(art$X, art$Y, P$template, ls_num(cfg$install$halo_base_m, 500))
-vals <- as.vector(t(cov[nrow(cov):1, , drop = FALSE]))
-col <- (seq_along(vals) - 1) %% P$nc + 1
-vals[col > fill_cols] <- 0                       # the rest of the grid keeps reeflocations.csv
-vals[is.na(P$depth)] <- NA
-
-out <- file.path(cfg$model$inputs_dir, "Initial Base Mapps", cfg$layers$baseline_zone_map)
-r <- terra::rast(P$template); terra::values(r) <- vals
-tmp <- file.path(tempdir(), basename(out))
-suppressWarnings(terra::writeRaster(r, tmp, filetype = "AAIGrid", overwrite = TRUE, NAflag = -9999))
-file.copy(tmp, out, overwrite = TRUE)
-z <- vals[col <= fill_cols & !is.na(vals)]
-cat(sprintf("%d artificial structures (%d inside the model grid); %d cells with structure, cover %.3f-%.3f (mean %.3f)\nWrote %s\n",
-            nrow(art), attr(cov, "n_points"), sum(z > 0), min(z[z > 0]), max(z), mean(z[z > 0]), out))
+# One map per halo radius: the main radius (the default file) and the sensitivity radii of the
+# structure preset, since every existing reef takes the sensitivity radius in those runs
+r0 <- ls_num(cfg$install$halo_base_m, 500)
+radii <- sort(unique(c(r0, unlist(lapply(ls_structure_presets(), `[[`, "sensitivity_radii")))))
+for (r in radii) {
+  cov <- ls_halo_cover(art$X, art$Y, P$template, r)
+  vals <- as.vector(t(cov[nrow(cov):1, , drop = FALSE]))
+  col <- (seq_along(vals) - 1) %% P$nc + 1
+  vals[col > fill_cols] <- 0                       # the rest of the grid keeps reeflocations.csv
+  vals[is.na(P$depth)] <- NA
+  name <- if (r == r0) cfg$layers$baseline_zone_map else sub("\\.asc$", sprintf("_%gm.asc", r), cfg$layers$baseline_zone_map)
+  out <- file.path(cfg$model$inputs_dir, "Initial Base Mapps", name)
+  rr <- terra::rast(P$template); terra::values(rr) <- vals
+  tmp <- file.path(tempdir(), basename(out))
+  suppressWarnings(terra::writeRaster(rr, tmp, filetype = "AAIGrid", overwrite = TRUE, NAflag = -9999))
+  file.copy(tmp, out, overwrite = TRUE)
+  z <- vals[col <= fill_cols & !is.na(vals)]
+  cat(sprintf("%g m halo: %d cells with structure, cover %.3f-%.3f -> %s\n", r, sum(z > 0), min(z[z > 0]), max(z), basename(out)))
+}
