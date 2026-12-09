@@ -256,18 +256,8 @@ ls_read_settings <- function(repo_root) {
 }
 
 ls_save_settings <- function(repo_root, cfg) {
-  st <- ls_read_settings(repo_root)
-  st$console_path <- cfg$model$console_path
-  tryCatch(write_json(st, ls_settings_file(repo_root), auto_unbox = TRUE, pretty = TRUE),
-           error = function(e) NULL)
-}
-
-# Where Ecospace keeps its spatial cache on this computer, found by ls_discover_cache()
-ls_remember_cache_roots <- function(repo_root, roots) {
-  if (is.null(repo_root)) return(invisible())
-  st <- ls_read_settings(repo_root)
-  st$cache_roots <- I(unique(as.character(roots)))
-  tryCatch(write_json(st, ls_settings_file(repo_root), auto_unbox = TRUE, pretty = TRUE),
+  tryCatch(write_json(list(console_path = cfg$model$console_path),
+                      ls_settings_file(repo_root), auto_unbox = TRUE, pretty = TRUE),
            error = function(e) NULL)
 }
 
@@ -1386,7 +1376,6 @@ ls_score <- function(df, objectives, area_km2 = 1, econ = ls_default_econ(), roi
 ls_new_session <- function(cfg, repo_root) {
   S <- new.env()
   S$cfg <- cfg
-  S$repo_root <- repo_root
   out_root <- file.path(repo_root, "Outputs", cfg$model$region)
   S$session_dir <- file.path(out_root, paste0("LiveSolver_", format(Sys.time(), "%Y%m%d_%H%M%S")))
   dir.create(S$session_dir, recursive = TRUE, showWarnings = FALSE)
@@ -1433,18 +1422,13 @@ ls_new_session <- function(cfg, repo_root) {
     S$spatiallog <- file.path(dirname(cfg$model$model_file),
                               paste0(sub("\\.eweaccdb$", "", basename(cfg$model$model_file)), "_spatiallog.txt"))
     S$guids <- S$P$layers$guid[!is.na(S$P$layers$guid)]
-    # Cache folders found on this computer in earlier sessions, then a search for this model's layers
-    known <- as.character(unlist(ls_read_settings(repo_root)$cache_roots))
-    S$cache_roots <- known[dir.exists(known)]
-    ls_discover_cache(S)
-    roots <- ls_ewe_cache_roots(S$cache_roots)
+    roots <- ls_ewe_cache_roots()
     ls_log(S, if (length(roots)) paste("Ecospace spatial cache:", paste(roots, collapse = "; "),
                                        "- this model's layers are cleared from it before every run") else
-      "No cached copies of this model's maps on this computer yet; the solver looks for them again after the first run.")
+      "No Ecospace spatial cache yet; it is looked for again (and cleared) before every run.")
   }
   S$alerts <- character()
   S$alert_keys <- character()
-  S$started_at <- Sys.time()
   started <- TRUE
   ls_log(S, sprintf("Session %s | %s | strategy: %s | %d runs%s", basename(S$session_dir), basename(cfg$model$model_file),
                     cfg$strategy$type, S$total_runs, if (isTRUE(cfg$search$dry_run)) " | DRY RUN (synthetic objectives)" else ""))
@@ -1543,16 +1527,12 @@ ls_next_job <- function(S) {
   # Run 1 is the status quo; it is repeated if Ecospace turned out to read maps elsewhere (see ls_check_run)
   redo <- isTRUE(S$redo_status_quo)
   S$redo_status_quo <- FALSE
-  # A layout repeated after its run turned out to read cached maps (see ls_check_run)
-  again <- if (!redo && idx != 1) S$redo_cand else NULL
-  if (!is.null(again)) S$redo_cand <- NULL
-  kind <- if (idx == 1 || redo) "baseline_none" else if (!is.null(again)) again$kind else {
+  kind <- if (idx == 1 || redo) "baseline_none" else {
     n_done <- sum(S$results$kind %in% c("random", "evolutionary"))
     if (cfg$search$algorithm == "evolutionary" && n_done >= ls_num(cfg$search$warmup, 0) && !is.null(ls_pick_parent(S))) "evolutionary" else "random"
   }
-  cand <- again$cand
-  if (!is.null(again)) ls_log(S, sprintf("Run_%04d repeats the layout of %s with the cache cleared.", idx, again$of))
-  for (attempt in seq_len(if (is.null(cand)) max(1, ls_num(cfg$search$max_retries, 50)) else 0)) {
+  cand <- NULL
+  for (attempt in seq_len(max(1, ls_num(cfg$search$max_retries, 50)))) {
     cand <- ls_generate_candidate(S$P, kind, if (kind == "evolutionary") ls_pick_parent(S) else NULL)
     if (kind == "baseline_none") break
     if (cand$feasible && !ls_candidate_key(cand) %in% S$seen) break
@@ -1601,8 +1581,8 @@ ls_start_job <- function(S, job) {
     }
   }
   # Ecospace caches converted habitat layers and reuses them instead of re-reading the files
-  job$cache_cleared <- ls_clear_ewe_cache(S$guids, S$cache_roots)
-  left <- list.files(ls_ewe_cache_dirs(S$guids, S$cache_roots), recursive = TRUE, full.names = TRUE)   # could not be deleted
+  ls_clear_ewe_cache(S$guids)
+  left <- list.files(ls_ewe_cache_dirs(S$guids), recursive = TRUE, full.names = TRUE)   # could not be deleted
   job$cache_left <- setNames(as.numeric(file.mtime(left)), left)
   cmd <- ls_write_cmd(P, job$run_dir, S$stconfig)
 
@@ -1686,93 +1666,27 @@ ls_finish_job <- function(S, job) {
 }
 
 # Ecospace's spatial data cache (EwECore cSpatialDataCache): converted copies of each external
-# layer in a folder named after the dataset's GUID (\<GUID>\<extent>\<cell size>\<date>...),
-# keyed only by GUID, extent, cell size and date. A rewritten map file never invalidates it, so the
-# solver deletes this model's GUID folders before every run and Ecospace has to read the maps again.
-# Where the cache lives depends on the console version and the computer (%APPDATA%\<product>\Cache\
-# Spatial on the development machine), so the solver searches for it and remembers what it finds.
-
-# Folders searched for the cache: the user's application-data, temp and Documents folders, plus extras
-ls_cache_search_bases <- function(extra = character()) {
-  home <- Sys.getenv("USERPROFILE", Sys.getenv("HOME"))
-  b <- c(Sys.getenv(c("APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "TEMP", "TMP")), file.path(home, "Documents"), extra)
-  b <- b[nzchar(b) & dir.exists(b)]
-  unique(normalizePath(b, winslash = "/"))
-}
-
-# Large folders that never hold Ecospace's cache; skipped to keep the search quick
-ls_cache_skip <- c("microsoft", "google", "mozilla", "packages", "node_modules", "npm-cache", "pip", "conda",
-                   "onedrive", "rstudio", "renv", "r", "git", ".git", "dropbox", "zoom", "slack", "teams",
-                   "discord", "spotify", "adobe", "nvidia", "intel", "jetbrains", "code", "windowsapps")
-
-# Breadth-first search for folders named after any of `guids`, at most `depth` levels below `bases`
-# and for at most `budget_sec` seconds
-ls_find_guid_dirs <- function(guids, bases, depth = 6, budget_sec = 30) {
-  guids <- tolower(guids)
-  t0 <- Sys.time()
-  hits <- character()
-  frontier <- bases
-  for (d in 0:depth) {
-    if (!length(frontier) || as.numeric(difftime(Sys.time(), t0, units = "secs")) > budget_sec) break
-    kids <- unlist(lapply(frontier, function(f) tryCatch(list.dirs(f, recursive = FALSE, full.names = TRUE),
-                                                          error = function(e) character())))
-    nm <- tolower(basename(kids))
-    hits <- c(hits, kids[nm %in% guids])
-    frontier <- kids[!nm %in% c(guids, ls_cache_skip)]
-  }
-  unique(normalizePath(hits, winslash = "/"))
-}
-
-# A GUID folder counts as Ecospace's cache when it sits in a folder called Spatial or anywhere under
-# a folder whose name contains "cache"; nothing else is ever deleted
-ls_is_cache_dir <- function(d) {
-  vapply(d, function(x) {
-    parts <- tolower(strsplit(gsub("\\\\", "/", dirname(x)), "/")[[1]])
-    basename(tolower(dirname(x))) == "spatial" || any(grepl("cache", parts, fixed = TRUE))
-  }, logical(1), USE.NAMES = FALSE)
-}
-
-# Cache folders (parents of the GUID folders) known on this computer: the usual places plus any
-# found by a search
-ls_ewe_cache_roots <- function(extra = character()) {
+# layer under %APPDATA%\<console product name>\Cache\Spatial\<dataset GUID>\..., keyed only by
+# GUID, extent, cell size and date. A rewritten map file never invalidates it, so the solver deletes
+# this model's GUID folders before every run and Ecospace has to read the maps again.
+ls_ewe_cache_roots <- function() {
   base <- Sys.getenv(c("APPDATA", "LOCALAPPDATA"))
   base <- unique(base[nzchar(base) & dir.exists(base)])
-  roots <- c(file.path(unlist(lapply(base, list.dirs, recursive = FALSE, full.names = TRUE)), "Cache", "Spatial"), extra)
-  unique(normalizePath(roots[dir.exists(roots)], winslash = "/"))
+  roots <- file.path(unlist(lapply(base, list.dirs, recursive = FALSE, full.names = TRUE)), "Cache", "Spatial")
+  roots[dir.exists(roots)]
 }
 
-ls_ewe_cache_dirs <- function(guids, extra = character()) {
-  roots <- ls_ewe_cache_roots(extra)
+ls_ewe_cache_dirs <- function(guids) {
+  roots <- ls_ewe_cache_roots()
   if (!length(roots) || !length(guids)) return(character())
   d <- as.vector(outer(roots, guids, file.path))
   d[dir.exists(d)]
 }
 
-ls_clear_ewe_cache <- function(guids, extra = character()) {
-  d <- ls_ewe_cache_dirs(guids, extra)
+ls_clear_ewe_cache <- function(guids) {
+  d <- ls_ewe_cache_dirs(guids)
   unlink(d, recursive = TRUE, force = TRUE)
   invisible(d)
-}
-
-# Searches this computer for the model's cached layers and adds their folders to S$cache_roots (and
-# to the machine's settings, so later sessions look there straight away). Returns the new folders.
-ls_discover_cache <- function(S, depth = 6, budget_sec = 30, extra_bases = character()) {
-  bases <- ls_cache_search_bases(c(extra_bases, dirname(S$cfg$model$console_path)))
-  hits <- ls_find_guid_dirs(S$guids, bases, depth, budget_sec)
-  cache <- hits[ls_is_cache_dir(hits)]
-  other <- setdiff(hits, cache)
-  if (length(other)) {
-    S$guid_dirs_other <- unique(c(S$guid_dirs_other, other))
-    ls_log(S, sprintf("Folders named after this model's map datasets but not in a cache folder (left alone): %s",
-                      paste(other, collapse = "; ")))
-  }
-  S$cache_searched <- unique(c(S$cache_searched, bases))
-  new <- setdiff(unique(dirname(cache)), S$cache_roots)
-  if (length(new)) {
-    S$cache_roots <- c(S$cache_roots, new)
-    ls_remember_cache_roots(S$repo_root, S$cache_roots)
-  }
-  new
 }
 
 # Diagnostics after a real run: did Ecospace read this run's structure map, and did anything change?
@@ -1804,112 +1718,19 @@ ls_check_grid <- function(S, log_lines) {
   }
 }
 
-# What a spatial log says Ecospace did: console version, which habitat each dataset feeds, and for
-# each habitat the files it read or the layers it took from its cache
-ls_parse_spatiallog <- function(lines) {
-  hdr <- function(k) {
-    v <- grep(paste0("^\"?", k, "\"?,"), lines, value = TRUE)[1]
-    if (is.na(v)) NA_character_ else gsub('^"|"$', "", sub(paste0("^\"?", k, "\"?,"), "", v))
-  }
-  lay <- regmatches(lines, regexec('^"Layer [0-9]+ (.*)",(.*)$', lines))
-  lay <- lay[lengths(lay) == 3]
-  layers <- data.frame(habitat = vapply(lay, `[`, "", 2), dataset = trimws(vapply(lay, `[`, "", 3)), stringsAsFactors = FALSE)
-  ev <- list(); cur <- NA_character_
-  for (ln in lines) {
-    m <- regmatches(ln, regexec("Accessing external data into Habitat \\((.*)\\)", ln))[[1]]
-    if (length(m) == 2) { cur <- m[2]; next }
-    if (is.na(cur) || !grepl("^Status", ln)) next
-    ev[[length(ev) + 1]] <- data.frame(
-      habitat = cur, file = if (grepl("Loaded data from '", ln)) sub(".*Loaded data from '(.*)'.*", "\\1", ln) else NA_character_,
-      cache = grepl("cache", ln, ignore.case = TRUE), text = trimws(ln), stringsAsFactors = FALSE)
-  }
-  events <- if (length(ev)) do.call(rbind, ev) else data.frame(habitat = character(), file = character(), cache = logical(), text = character())
-  list(version = hdr("EwEVersion"), layers = layers, events = events)
-}
-
-# How Ecospace got one dataset's layer in a run: "file" (read the solver's map), "other" (read a
-# different file), "cache" (took it from its cache), "none" (never accessed it), or "unknown" (no log)
-ls_layer_source <- function(info, dataset, target) {
-  if (is.null(info)) return(list(how = "unknown"))
-  norm <- function(x) tolower(gsub("\\\\", "/", x))
-  hab <- info$layers$habitat[tolower(info$layers$dataset) == tolower(dataset)]
-  e <- info$events[if (length(hab)) info$events$habitat %in% hab else grepl(dataset, info$events$file, ignore.case = TRUE), , drop = FALSE]
-  if (!nrow(e)) return(list(how = "none", habitat = hab))
-  files <- unique(e$file[!is.na(e$file)])
-  if (any(e$cache)) return(list(how = "cache", habitat = hab, files = files, text = e$text[e$cache][1]))
-  if (any(norm(files) == norm(target))) return(list(how = "file", habitat = hab, files = files))
-  if (length(files)) return(list(how = "other", habitat = hab, files = files))
-  list(how = "none", habitat = hab)
-}
-
-# The spatial log Ecospace wrote during this run: next to the model, or (other console versions) in
-# the run's output folder or the console's folder
-ls_find_spatiallog <- function(S, job) {
-  cand <- c(S$spatiallog, list.files(unique(c(job$run_dir, dirname(S$cfg$model$console_path), dirname(S$cfg$model$model_file))),
-                                     pattern = "spatial.*log.*\\.txt$", recursive = TRUE, full.names = TRUE, ignore.case = TRUE))
-  cand <- unique(cand[!is.na(cand) & file.exists(cand)])
-  cand <- cand[basename(cand) != "spatiallog.txt" | dirname(cand) != job$run_dir]   # not the solver's own copy
-  fresh <- cand[file.mtime(cand) >= job$started - 5]
-  if (!length(fresh)) return(NULL)
-  fresh[which.max(file.mtime(fresh))]
-}
-
-# Plain-language reason why a scenario that changed the maps gave exactly the status quo's outcomes
-ls_explain_identical <- function(S, job, src) {
-  struct <- S$cfg$layers$structure_layer
-  target <- S$targets[[struct]]
-  guid   <- S$P$layers$guid[S$P$layers$name == struct][1]
-  ver    <- if (!is.null(job$log_info$version) && !is.na(job$log_info$version)) sprintf(" (Ecospace %s)", job$log_info$version) else ""
-  searched <- if (length(S$cache_searched)) paste(S$cache_searched, collapse = "; ") else "none"
-  switch(src$how,
-    unknown = sprintf(paste("Ecospace wrote no spatial log for this run, so it probably ran without the external habitat maps.",
-                            "Check that the console version supports this model's spatial configuration (%s).", "Console: %s"),
-                      basename(S$cfg$model$stconfig), S$cfg$model$console_path),
-    none = sprintf(paste("Ecospace never accessed the %s layer during this run%s, so it used the reef map stored inside the model.",
-                         "The model's habitat may not be linked to the spatial configuration's dataset (GUID %s), or the console",
-                         "does not support that dataset type."), struct, ver, guid),
-    other = sprintf("Ecospace read the %s map from %s instead of the file the solver wrote (%s)%s.",
-                    struct, paste(src$files, collapse = ", "), target, ver),
-    cache = if (length(job$cache_cleared)) {
-      sprintf(paste("Ecospace took the %s layer from its cache even though the solver cleared %s before the run%s.",
-                    "Another copy of Ecospace (the EwE desktop program or a second console) is probably open and holding",
-                    "the cache: close it and start again."), struct, paste(dirname(job$cache_cleared), collapse = ", "), ver)
-    } else {
-      sprintf(paste("Ecospace took the %s layer from its cache instead of reading the new map file%s, and the solver could not",
-                    "find that cache on this computer (searched %s). Search the computer for a folder named %s, delete it,",
-                    "and send its location to the Live Solver maintainers."), struct, ver, searched, guid)
-    },
-    file = sprintf(paste("Ecospace read the new %s map (%s)%s, so the maps reach the model, but no outcome changed.",
-                         "The changed cells may be ones where the model gives reef no effect on the objective species,",
-                         "or the change is too small to register. Compare the maps in %s with the status quo's."),
-                   struct, target, ver, file.path(job$run, "Maps")))
-}
-
 ls_check_run <- function(S, job, obj) {
   norm_path <- function(x) tolower(gsub("\\\\", "/", x))
-  log <- ls_find_spatiallog(S, job)
+  log <- S$spatiallog
   loaded <- character()
-  job$log_info <- NULL
-  if (!is.null(log)) {
-    if (!identical(norm_path(log), norm_path(S$spatiallog))) {
-      ls_log(S, sprintf("Ecospace writes its spatial log to %s; the solver reads it from there.", log))
-      S$spatiallog <- log
-    }
+  if (!is.null(log) && file.exists(log) && file.mtime(log) >= job$started - 5) {
     file.copy(log, file.path(job$run_dir, "spatiallog.txt"), overwrite = TRUE)
     log_lines <- readLines(log, warn = FALSE)
-    job$log_info <- ls_parse_spatiallog(log_lines)
     loaded <- unique(sub(".*Loaded data from '(.*)'.*", "\\1", grep("Loaded data from '", log_lines, value = TRUE)))
     ls_check_grid(S, log_lines)
-    # The first run creates the cache on a computer that has never run this model: find it now
-    if (job$kind == "baseline_none" && !length(ls_ewe_cache_dirs(S$guids, S$cache_roots))) {
-      new <- ls_discover_cache(S)
-      if (length(new)) ls_log(S, sprintf("Found Ecospace's spatial cache at %s; this model's layers are cleared from it before every run.",
-                                         paste(new, collapse = "; ")))
-    }
     # Ecospace reports cached layers as "Loaded from cache" even when it filled the cache from the
     # maps during this run. The run is stale only if a cache entry for this model could not be deleted
     # beforehand (for example because another program had it open) and Ecospace did not rewrite it.
-    cached <- list.files(ls_ewe_cache_dirs(S$guids, S$cache_roots), recursive = TRUE, full.names = TRUE)
+    cached <- list.files(ls_ewe_cache_dirs(S$guids), recursive = TRUE, full.names = TRUE)
     left   <- job$cache_left %||% numeric()
     stale  <- cached[cached %in% names(left) & as.numeric(file.mtime(cached)) <= left[cached]]
     if (length(stale)) {
@@ -1925,18 +1746,8 @@ ls_check_run <- function(S, job, obj) {
     }
     if (length(cached)) ls_log(S, sprintf("%s: Ecospace cached this run's layers afresh (%d file(s)).", job$run, length(cached)))
   } else {
-    ls_alert(S, sprintf("%s: Ecospace wrote no spatial log (%s), so the solver cannot confirm which maps it read.", job$run, S$spatiallog),
+    ls_alert(S, sprintf("%s: Ecospace wrote no spatial log (%s), so the solver cannot confirm which maps it read.", job$run, log),
              key = "no_spatiallog")
-  }
-  src <- ls_layer_source(job$log_info, S$cfg$layers$structure_layer, S$targets[[S$cfg$layers$structure_layer]])
-  if (job$kind == "baseline_none" && !isTRUE(S$source_logged)) {
-    S$source_logged <- TRUE
-    ls_log(S, sprintf("%s: %s; reef layer %s.", job$run,
-                      if (!is.null(job$log_info$version) && !is.na(job$log_info$version)) paste("Ecospace", job$log_info$version) else "Ecospace version not reported",
-                      switch(src$how, file = paste("read from", S$targets[[S$cfg$layers$structure_layer]]),
-                             other = paste("read from", paste(src$files, collapse = ", ")),
-                             cache = "taken from Ecospace's cache", none = "not accessed (the model's own map was used)",
-                             unknown = "source unknown (no spatial log)")))
   }
 
   # Ecospace may read the maps listed in the STConfig saved with the model, not the one passed to it.
@@ -1979,38 +1790,8 @@ ls_check_run <- function(S, job, obj) {
   if (job$kind != "baseline_none" && changed && nrow(sq)) {
     same <- vapply(names(obj), function(n) isTRUE(all.equal(as.numeric(obj[[n]]), as.numeric(sq[[n]][1]), tolerance = 0)), logical(1))
     if (all(same)) {
-      n_changed <- length(job$cand$install) + length(job$cand$decom)
-      # The usual cause is Ecospace reusing its cache from a folder the solver did not know about: search
-      # more widely, clear what is found and repeat this layout once (and the status quo, if the cache
-      # predates the session) before reporting a problem
-      if (src$how %in% c("cache", "none", "unknown") && !isTRUE(S$cache_retry_done)) {
-        S$cache_retry_done <- TRUE
-        home <- Sys.getenv("USERPROFILE", Sys.getenv("HOME"))
-        new <- ls_discover_cache(S, depth = 8, budget_sec = 120,
-                                 extra_bases = c(home, dirname(dirname(S$cfg$model$console_path)), dirname(S$cfg$model$model_file)))
-        if (length(new)) {
-          old <- list.files(ls_ewe_cache_dirs(S$guids, new), recursive = TRUE, full.names = TRUE)
-          predates <- length(old) && any(file.mtime(old) < S$started_at)
-          ls_clear_ewe_cache(S$guids, new)
-          S$results$kind[S$results$run == job$run] <- "probe"
-          S$redo_cand <- list(cand = job$cand, kind = job$kind, of = job$run)
-          S$total_runs <- S$total_runs + 1
-          if (predates) {
-            S$results$kind[S$results$kind == "baseline_none"] <- "probe"
-            S$redo_status_quo <- TRUE
-            S$total_runs <- S$total_runs + 1
-          }
-          ls_alert(S, sprintf(paste("%s changed %d cells but every outcome was identical to the status quo: Ecospace was reusing",
-                                    "its cache at %s, which the solver did not know about. The solver cleared it, will clear it",
-                                    "before every run from now on, and repeats %s%s."),
-                              job$run, n_changed, paste(new, collapse = "; "),
-                              if (predates) "the status quo run and this layout" else "this layout",
-                              " (the identical run is not scored)"), key = "cache_found")
-          return(invisible())
-        }
-      }
-      ls_alert(S, sprintf("%s changed %d cells but every outcome is identical to the status quo. Why: %s",
-                          job$run, n_changed, ls_explain_identical(S, job, src)), key = "identical")
+      ls_alert(S, sprintf("%s changed %d cells but every outcome is identical to the status quo; Ecospace may not be reading the new maps.",
+                          job$run, length(job$cand$install) + length(job$cand$decom)), key = "identical")
     }
   }
 }

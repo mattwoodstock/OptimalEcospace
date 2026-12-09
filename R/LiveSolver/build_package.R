@@ -73,28 +73,6 @@ if (!nzchar(sha)) sha <- tryCatch(system2("git", c("rev-parse", "HEAD"), stdout 
 writeLines(sprintf("%s (built %s)", substr(sha[1], 1, 7), format(Sys.time(), "%Y-%m-%d %H:%M UTC", tz = "UTC")),
            file.path(stage, "R/LiveSolver/VERSION"))
 
-# Machine-neutral copies of the spatial configuration and command template: no folder of the
-# computer the package was built on. The solver points them at the user's own folders before every run.
-for (f in files[grepl("STConfig\\.xml$", files, ignore.case = TRUE)]) {
-  p <- file.path(stage, f)
-  doc <- xml2::read_xml(p)
-  for (src in xml2::xml_find_all(doc, "//Source")) { xml2::xml_text(src) <- "."; xml2::xml_attr(src, "IsRelative") <- "True" }
-  for (fn in xml2::xml_find_all(doc, "//Configuration/File")) xml2::xml_text(fn) <- basename(gsub("\\\\", "/", xml2::xml_text(fn)))
-  xml2::write_xml(doc, p)
-}
-for (f in files[grepl("\\.txt$", files) & grepl("^Inputs/", files)]) {
-  p <- file.path(stage, f)
-  lines <- readLines(p, warn = FALSE)
-  if (!any(grepl("<EWE_MODEL_FILE>", lines, fixed = TRUE))) next
-  reg <- basename(dirname(f))
-  model <- basename(gsub("\\\\", "/", trimws(strsplit(grep("^\\s*<EWE_MODEL_FILE>\\s*,", lines, value = TRUE)[1], ",")[[1]][2])))
-  stc <- basename(files[grepl("STConfig\\.xml$", files, ignore.case = TRUE) & dirname(files) == dirname(f)][1])
-  lines <- ls_set_tag(lines, "<EWE_MODEL_FILE>", paste("Model", reg, model, sep = "\\"))
-  lines <- ls_set_tag(lines, "<SPATIAL_CONFIG_FILE>", paste("Inputs", reg, stc, sep = "\\"))
-  lines <- ls_set_tag(lines, "<ECOSPACE_OUTPUT_DIR>", paste("Outputs", reg, sep = "\\"))
-  writeLines(lines, p)
-}
-
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 zip_path <- file.path(normalizePath(out_dir, winslash = "/"), paste0(pkg_name, ".zip"))
 unlink(zip_path)
