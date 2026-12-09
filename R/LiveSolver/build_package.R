@@ -51,7 +51,8 @@ for (reg in list.dirs(file.path(repo_root, "Inputs"), full.names = FALSE, recurs
   pdir <- ls_pristine_dir(inputs_dir, "auto")
   if (!is.null(pdir)) maps <- c(maps, file.path(pdir, c(basename(info$layers$file), defaults$layers$basemap_file,
                                                         defaults$install$exclusions_file,
-                                                        defaults$layers$baseline_fill_map)))
+                                                        defaults$layers$baseline_fill_map,
+                                                        defaults$layers$baseline_zone_map)))
   maps <- maps[file.exists(maps)]
   files <- c(files, model_rel, rel(info$stconfig), rel(info$cmd_template), vapply(maps, rel, ""))
 }

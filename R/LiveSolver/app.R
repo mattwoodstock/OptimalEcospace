@@ -167,7 +167,7 @@ ui <- page_navbar(
           selectInput("basemap_file", "Basemap (depth)", choices = NULL),
           selectInput("existing_file", "Existing structures map", choices = NULL),
           radioButtons("reef_baseline", "Existing reefs", c(
-            "Automatic: from reeflocations.csv when present (reef halos; Alabama zone gets the mean cover)" = "auto",
+            "Automatic: reeflocations.csv (reef halos), plus the supplementary structure-cover map where present" = "auto",
             "From the structure map" = "map")),
           radioButtons("existing_cover", "Cover of each existing structure cell", c(
             "Automatic: keep fractional maps; presence (0/1) maps get one module's cover" = "auto",
@@ -180,17 +180,43 @@ ui <- page_navbar(
                         placeholder = "<ECOSIM_VULNERABILITIES_INDEXED>(1),2.5, Indexed.Single")
         ),
 
+        accordion_panel("Maps",
+          radioButtons("map_area", "Maps show", c("The whole model area" = "all", "Florida only (east of 87.5\u00b0 W)" = "florida"))
+        ),
+
         accordion_panel("Strategy",
           radioButtons("strategy_type", "Strategy", choices = c(
             "Install new structures" = "install",
             "Decommission existing structures" = "decommission",
-            "Mixed: decommission and install" = "mixed")),
+            "Mixed: decommission and install" = "mixed",
+            "Add a specific structure (e.g. a scuttled ship)" = "structure")),
           conditionalPanel("input.strategy_type == 'mixed'",
-            checkboxInput("shared_budget", "Shared budget (removals are paid from the installation budget)", FALSE))
+            checkboxInput("shared_budget", "Shared budget (removals are paid from the installation budget)", FALSE)),
+          conditionalPanel("input.strategy_type == 'structure'",
+            helpText("Runs the status quo and the model with one structure added at a known position, treated as a",
+                     "single unit with its own footprint and relief. The number of scenarios is set automatically."),
+            selectInput("st_preset", "Preset", c(names(ls_structure_presets()), "Custom"), width = "260px"),
+            uiOutput("st_note"),
+            textInput("st_name", "Name", defaults$structure$name),
+            layout_columns(col_widths = c(6, 6),
+              num("st_lat", "Latitude (decimal degrees)", defaults$structure$lat, step = 0.001),
+              num("st_lon", "Longitude (decimal degrees)", defaults$structure$lon, step = 0.001)),
+            layout_columns(col_widths = c(4, 4, 4),
+              num("st_length", "Length (m)", defaults$structure$length_m, min = 0),
+              num("st_beam", "Beam / width (m)", defaults$structure$beam_m, min = 0),
+              num("st_relief", "Relief above bottom (m)", defaults$structure$relief_m, min = 0)),
+            num("st_cost", "Project cost (USD)", defaults$structure$cost_usd, min = 0, step = 100000),
+            radioButtons("st_halo", "Halo", c("Footprint plus a fixed halo" = "fixed",
+                                               "Module rule: halo grows with each neighbouring reef cell" = "rule")),
+            num("st_halo_m", "Halo radius (m)", defaults$structure$halo_m, min = 0, step = 50),
+            checkboxInput("st_sens", "Sensitivity: also run other halo radii and the other halo option", isTRUE(defaults$structure$sensitivity)),
+            conditionalPanel("input.st_sens",
+              textInput("st_radii", "Sensitivity halo radii (m, comma-separated)",
+                        paste(defaults$structure$sensitivity_radii, collapse = ", "))))
         ),
 
         accordion_panel("Installation: reef modules",
-          conditionalPanel("input.strategy_type == 'decommission'", helpText("Not used by the selected strategy.")),
+          conditionalPanel("input.strategy_type == 'decommission' || input.strategy_type == 'structure'", helpText("Not used by the selected strategy.")),
           helpText("As in structure_optimization.R: each scenario draws a random budget up to the maximum and drops",
                    "batches of concrete modules into random eligible cells until it is spent. A module covers its",
                    "footprint plus a halo that grows with neighbouring reef; cover in a cell saturates as modules stack."),
@@ -251,7 +277,7 @@ ui <- page_navbar(
         ),
 
         accordion_panel("Decommissioning constraints",
-          conditionalPanel("input.strategy_type == 'install'", helpText("Not used by the selected strategy.")),
+          conditionalPanel("input.strategy_type == 'install' || input.strategy_type == 'structure'", helpText("Not used by the selected strategy.")),
           h6("Budget & quantity"),
           num("dec_budget", "Removal budget (USD)", defaults$decom$budget, min = 0, step = 50000),
           layout_columns(
@@ -617,9 +643,17 @@ server <- function(input, output, session) {
         natural_habitats = input$natural_habitats %||% character(), basemap_file = input$basemap_file,
         pristine_source = input$pristine_source %||% "auto", existing_cover = input$existing_cover %||% "auto",
         reef_baseline = input$reef_baseline %||% "auto", baseline_fill_map = defaults$layers$baseline_fill_map,
-        baseline_fill_cols = defaults$layers$baseline_fill_cols
+        baseline_fill_cols = defaults$layers$baseline_fill_cols, baseline_zone_map = defaults$layers$baseline_zone_map
       ),
       strategy = list(type = input$strategy_type, shared_budget = input$shared_budget),
+      display = list(map_area = input$map_area %||% "all"),
+      structure = list(name = input$st_name %||% defaults$structure$name, lat = nv("st_lat", defaults$structure$lat),
+                       lon = nv("st_lon", defaults$structure$lon), length_m = nv("st_length", defaults$structure$length_m),
+                       beam_m = nv("st_beam", defaults$structure$beam_m), relief_m = nv("st_relief", defaults$structure$relief_m),
+                       cost_usd = nv("st_cost", defaults$structure$cost_usd), halo = input$st_halo %||% "fixed",
+                       halo_m = nv("st_halo_m", defaults$structure$halo_m), sensitivity = isTRUE(input$st_sens),
+                       sensitivity_radii = suppressWarnings(as.numeric(strsplit(input$st_radii %||% "", "[,; ]+")[[1]])),
+                       note = defaults$structure$note),
       install = list(
         budget = nv("inst_budget", defaults$install$budget), budget_min = nv("inst_budget_min", NA),
         budget_sampling = input$inst_budget_sampling %||% "uniform", budget_skew = nv("inst_budget_skew", defaults$install$budget_skew),
@@ -663,6 +697,29 @@ server <- function(input, output, session) {
   config_d <- debounce(config, 600)
 
   # Configuration -> inputs (for loading a saved .json) ----
+  # Longitude range for every map (Setup > Maps)
+  map_xlim <- function(P) if (is.null(P)) NULL else ls_map_xlim(P, input$map_area %||% "all")
+
+  # Strategy "structure": fill the fields from a preset or a loaded configuration
+  push_structure <- function(sp) {
+    if (is.null(sp)) return(invisible())
+    updateTextInput(session, "st_name", value = sp$name %||% "")
+    nums <- c(st_lat = sp$lat, st_lon = sp$lon, st_length = sp$length_m, st_beam = sp$beam_m, st_relief = sp$relief_m,
+              st_cost = sp$cost_usd, st_halo_m = sp$halo_m)
+    for (id in names(nums)) updateNumericInput(session, id, value = ls_num(nums[[id]]))
+    updateRadioButtons(session, "st_halo", selected = sp$halo %||% "fixed")
+    updateCheckboxInput(session, "st_sens", value = isTRUE(sp$sensitivity))
+    updateTextInput(session, "st_radii", value = paste(unlist(sp$sensitivity_radii), collapse = ", "))
+  }
+  observeEvent(input$st_preset, {
+    sp <- ls_structure_presets()[[input$st_preset]]
+    if (!is.null(sp)) push_structure(sp)
+  }, ignoreInit = TRUE)
+  output$st_note <- renderUI({
+    sp <- ls_structure_presets()[[input$st_preset %||% ""]]
+    if (!is.null(sp$note)) p(class = "small text-muted", sp$note)
+  })
+
   push_scalar_inputs <- function(cfg) {
     M <- cfg$model; I <- cfg$install; D <- cfg$decom; Se <- cfg$search
     nums <- c(ecosim_scenario = M$ecosim_scenario, ecospace_scenario = M$ecospace_scenario, n_years = M$n_years,
@@ -691,9 +748,10 @@ server <- function(input, output, session) {
     for (id in names(checks)) updateCheckboxInput(session, id, value = isTRUE(checks[[id]]))
     radios <- c(inst_budget_sampling = I$budget_sampling %||% "uniform", pristine_source = cfg$layers$pristine_source %||% "auto", existing_cover = cfg$layers$existing_cover %||% "auto",
                 reef_baseline = cfg$layers$reef_baseline %||% "auto",
-                strategy_type = cfg$strategy$type, dec_cost_source = D$cost_source,
+                strategy_type = cfg$strategy$type, dec_cost_source = D$cost_source, map_area = cfg$display$map_area %||% "all",
                 algorithm = Se$algorithm)
     for (id in names(radios)) updateRadioButtons(session, id, selected = radios[[id]])
+    push_structure(cfg$structure)
     updateSelectInput(session, "inst_displacement", selected = I$displacement)
     updateSelectInput(session, "dec_selection", selected = D$selection)
     updateTextInput(session, "console_path", value = M$console_path)
@@ -758,7 +816,12 @@ server <- function(input, output, session) {
   output$preview_plot <- renderPlot({
     P <- preview()$P
     req(P)
-    ls_plot_layout(P, rv$sample, if (is.null(rv$sample)) "Eligible cells under current constraints" else "Sampled candidate")
+    if (identical(P$cfg$strategy$type, "structure") && is.null(rv$sample)) {
+      cand <- tryCatch(ls_structure_candidate(P, P$cfg$structure), error = function(e) NULL)
+      return(ls_plot_layout(P, cand, paste(P$cfg$structure$name, "(outlined) with existing reefs"), show_eligible = FALSE, xlim = map_xlim(P)))
+    }
+    ls_plot_layout(P, rv$sample, if (is.null(rv$sample)) "Eligible cells under current constraints" else "Sampled candidate",
+                   xlim = map_xlim(P))
   })
   output$preview_summary <- renderTable(preview()$P$summary, colnames = FALSE, striped = TRUE, spacing = "xs")
 
@@ -955,13 +1018,13 @@ server <- function(input, output, session) {
   output$best_map <- renderPlot({
     b <- best_row()
     req(b)
-    ls_plot_layout(rv$S$P, rv$S$cands[[b$run]], show_eligible = FALSE)
+    ls_plot_layout(rv$S$P, rv$S$cands[[b$run]], show_eligible = FALSE, xlim = map_xlim(rv$S$P))
   })
   output$roi_title <- renderText({ b <- best_roi_row(); if (is.null(b)) "Best ROI layout" else paste("Best ROI layout:", b$run) })
   output$roi_map <- renderPlot({
     b <- best_roi_row()
     req(b)
-    ls_plot_layout(rv$S$P, rv$S$cands[[b$run]], show_eligible = FALSE)
+    ls_plot_layout(rv$S$P, rv$S$cands[[b$run]], show_eligible = FALSE, xlim = map_xlim(rv$S$P))
   })
   output$current_title <- renderText({
     rv$tick
@@ -973,7 +1036,7 @@ server <- function(input, output, session) {
     S <- rv$S
     req(S, length(S$cands))
     run <- if (!is.null(rv$job)) rv$job$run else tail(names(S$cands), 1)
-    ls_plot_layout(S$P, S$cands[[run]], show_eligible = FALSE)
+    ls_plot_layout(S$P, S$cands[[run]], show_eligible = FALSE, xlim = map_xlim(S$P))
   })
   output$log_text <- renderText({
     rv$tick
@@ -1015,7 +1078,7 @@ server <- function(input, output, session) {
   })
   output$detail_map <- renderPlot({
     r <- detail_row()
-    ls_plot_layout(rv$S$P, rv$S$cands[[r$run]], show_eligible = FALSE)
+    ls_plot_layout(rv$S$P, rv$S$cands[[r$run]], show_eligible = FALSE, xlim = map_xlim(rv$S$P))
   })
   output$detail_table <- renderTable({
     r <- detail_row()
@@ -1083,7 +1146,7 @@ server <- function(input, output, session) {
     fq <- freq_ready()
     a <- input$freq_action
     ls_plot_frequency(rv$S$P, fq$maps[[paste0(a, "_top")]], fq$maps[[paste0(a, "_bottom")]], fq$cutoff, fq$pct,
-                      sprintf("Cells %s by the top and bottom %s%% of runs", freq_label(), input$freq_pct))
+                      sprintf("Cells %s by the top and bottom %s%% of runs", freq_label(), input$freq_pct), xlim = map_xlim(rv$S$P))
   })
   output$freq_table <- renderTable({
     fq <- freq_ready()

@@ -10,6 +10,5 @@ dist/
 R/LiveSolver/VERSION
 LiveSolver_settings.json
 
-# Private data: never commit or publish (ROV surveys of the Alabama Artificial Reef Zone, unpublished reef locations)
+# Private data: never commit or publish
 Inputs/private/
-*ROV*.xlsx

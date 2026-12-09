@@ -5,8 +5,8 @@
 ### the Live Solver engine and compares them:      ###
 ###  1. status quo (existing reefs only)           ###
 ###  2. SS United States wreck, 500 m halo         ###
-###  3. sensitivity: the solver's halo rule (halo  ###
-###     grows with each neighbouring reef cell)    ###
+###  3. sensitivity: halo radii from the literature###
+###     (0, 30, 80 m) and the module halo rule     ###
 ###                                               ###
 ### Usage (from the repository root):              ###
 ###   Rscript R/Scenarios/ss_united_states.R       ###
@@ -24,73 +24,25 @@ repo_root <- normalizePath(file.path(here, "..", ".."), winslash = "/")
 old_wd <- setwd(file.path(repo_root, "R", "LiveSolver"))
 source("solver_engine.R")
 setwd(old_wd)
+source(file.path(repo_root, "R", "Scenarios", "marmap_maps.R"))
 
-# The wreck ----
-# Okaloosa County deployment position (proposed; the as-built survey may differ slightly), sunk
-# upright on 11 Nov 2026 in about 55 m (180 ft) with its upper decks about 18 m (60 ft) below the
-# surface: 302 m (990 ft) long, 31 m (101.5 ft) beam, about 37 m of relief.
-wreck <- list(lat = 30 + 7.148 / 60, lon = -(86 + 46.755 / 60), length_m = 302, beam_m = 31,
-              relief_m = 37, halo_m = 500, cost_usd = 10.1e6)
-
+# The wreck: the Live Solver's "SS United States" preset (strategy "Add a specific structure").
+# Runs the status quo, the wreck with its own footprint plus a 500 m halo (Scenario 2) and, as
+# sensitivity runs, halo radii from the literature (0, 30 and 80 m; see ls_structure_presets) and the
+# module halo rule (halo grows with each neighbouring reef cell).
 cfg <- ls_default_config(repo_root)
 if (length(args)) cfg$model$console_path <- normalizePath(args[1], winslash = "/", mustWork = TRUE)
-cfg$search$dry_run <- FALSE
-cfg$search$iterations <- 2
-cfg$install$unit_footprint_m2 <- wreck$length_m * wreck$beam_m
-cfg$install$unit_height_m     <- wreck$relief_m
-cfg$install$unit_cost         <- wreck$cost_usd
-cfg$install$max_batch_discount <- 0
 if (!file.exists(cfg$model$console_path)) stop("Ecospace console not found: ", cfg$model$console_path)
+cfg$search$dry_run <- FALSE
+cfg$strategy$type <- "structure"
+cfg$display$map_area <- "florida"      # maps show Florida waters only
+cfg$structure <- ls_structure_presets()[["SS United States"]]
+wreck <- cfg$structure
 
-S <- ls_new_session(cfg, repo_root)
+S <- ls_run_session(cfg, repo_root)     # restores the Inputs maps when it ends, even after an error
 P <- S$P
-cell <- terra::cellFromXY(P$template, cbind(wreck$lon, wreck$lat))
-if (is.na(cell) || is.na(P$depth[cell])) stop("The wreck position is not on a water cell of the model grid.")
-rc <- terra::rowColFromCell(P$template, cell)
-ls_log(S, sprintf("SS United States: cell %d (row %d, column %d), depth %.0f m, existing reef cover %.3f",
-                  cell, rc[1], rc[2], P$depth[cell], P$struct0[cell]))
-
-# Layers for one structure in `cell`: the solver's halo rule (rule = TRUE), or the wreck's own
-# footprint plus a fixed halo, with natural habitat making room for the reef as in the solver
-wreck_layers <- function(rule) {
-  cand <- list(kind = "random", install = cell, modules = 1, decom = integer(0), install_cost = wreck$cost_usd,
-               decom_cost = 0, budget_drawn = wreck$cost_usd, feasible = TRUE, note = "")
-  L <- ls_apply_candidate(P, cand)
-  if (!rule) {
-    before <- P$struct0[cell]
-    r0 <- sqrt(cfg$install$unit_footprint_m2 / pi)
-    frac <- pi * (r0 + wreck$halo_m)^2 / P$cell_area_m2[cell]
-    new <- ls_poisson_cover(before, frac, ls_num(cfg$install$max_reef_fraction, 1))
-    L$structure[cell] <- new
-    room0 <- max(1e-12, 1 - before)
-    resc <- max(0, (room0 - (new - before)) / room0)
-    for (h in names(L$habitats)) L$habitats[[h]][cell] <- P$hab0[[h]][cell] * resc
-    L$metrics$mean_capacity <- new
-  }
-  cand$layers <- L
-  cand
-}
-apply_orig <- ls_apply_candidate
-ls_apply_candidate <- function(P, cand) if (!is.null(cand$layers)) cand$layers else apply_orig(P, cand)
-
-runs <- list(
-  list(run = "Run_0001_Status_Quo", kind = "baseline_none", cand = NULL),
-  list(run = "Run_0002_SS_United_States", kind = "random", cand = wreck_layers(rule = FALSE)),
-  list(run = "Run_0003_SS_United_States_solver_halo", kind = "random", cand = wreck_layers(rule = TRUE))
-)
-runs[[1]]$cand <- ls_generate_candidate(P, "baseline_none")
-S$total_runs <- length(runs)
-# The original Inputs maps and STConfig are put back even if a run fails or the script is interrupted
-tryCatch(for (k in seq_along(runs)) {
-  r <- runs[[k]]
-  S$i <- k
-  S$cands[[r$run]] <- r$cand
-  job <- list(idx = k, run = r$run, kind = r$kind, cand = r$cand, run_dir = file.path(S$session_dir, r$run), started = Sys.time())
-  if (!is.null(r$cand$layers)) ls_log(S, sprintf("%s: reef cover in the wreck cell %.3f -> %.3f", r$run, P$struct0[cell], r$cand$layers$structure[cell]))
-  job <- ls_start_job(S, job)
-  while (job$state == "running") { Sys.sleep(2); job <- ls_poll_job(S, job) }
-  ls_finish_job(S, job)
-}, finally = ls_close_session(S))
+runs <- lapply(S$results$run, function(r) list(run = r, cand = S$cands[[r]]))
+cell <- runs[[2]]$cand$install
 
 # Results ----
 out <- S$session_dir
@@ -118,22 +70,46 @@ compare <- function(pattern) {
 }
 tab <- rbind(compare("Annual_Average_Biomass"), compare("Annual_Average_Catch"))
 write.csv(tab, file.path(out, "ssus_group_changes.csv"), row.names = FALSE)
-write.csv(S$results, file.path(out, "ssus_objectives.csv"), row.names = FALSE)
 
 figs <- file.path(repo_root, "docs", "figures")
 dir.create(figs, recursive = TRUE, showWarnings = FALSE)
 png_both <- function(name, w, h, expr) {
   for (f in c(file.path(out, name), file.path(figs, name))) { png(f, w, h, res = 150); expr(); dev.off() }
 }
-# Map: reef cover around the wreck, status quo vs Scenario 2
-png_both("ssus_map.png", 1500, 700, function() {
-  op <- par(mfrow = c(1, 2)); on.exit(par(op))
-  ls_plot_layout(P, NULL, "Status quo: existing reef cover", show_eligible = FALSE)
-  points(wreck$lon, wreck$lat, pch = 4, col = "#d62728", lwd = 2, cex = 1.4)
-  ls_plot_layout(P, runs[[2]]$cand, "Scenario 2: SS United States", show_eligible = FALSE)
-  points(wreck$lon, wreck$lat, pch = 4, col = "#d62728", lwd = 2, cex = 1.4)
-})
-# Percent change by group (Scenario 2, biomass and catch, groups that changed)
+# Figure 1: marmap bathymetry (1 arc-minute), Florida waters, and the wreck's cell with its halo radii
+ssm_structure_figure(P, wreck, ssm_load_bathy(repo_root), c(file.path(out, "ssus_map.png"), file.path(figs, "ssus_map.png")))
+# Metrics for every run (mean of the last N years, % change vs the status quo): biomass and catch of
+# each federally managed reef fish (all life stages) and their totals, fishery revenue, and the
+# biodiversity of the whole community's biomass (Shannon H', Pielou evenness J', Simpson 1 - sum p^2)
+fed <- ls_fed_species
+last_mean <- function(run, pattern) {
+  d <- read_all(run, pattern)
+  if (is.null(d)) return(NULL)
+  rows <- which(d$Year >= max(d$Year, na.rm = TRUE) - (last_n - 1))
+  colMeans(d[rows, -1, drop = FALSE], na.rm = TRUE)
+}
+metrics <- function(run) {
+  b <- last_mean(run, "Annual_Average_Biomass"); k <- last_mean(run, "Annual_Average_Catch")
+  sp <- function(v, s) if (is.null(v)) NA_real_ else sum(v[grepl(s, tolower(names(v)), fixed = TRUE)], na.rm = TRUE)
+  p <- b[is.finite(b) & b > 0]; p <- p / sum(p)
+  H <- -sum(p * log(p))
+  c(setNames(vapply(fed, function(s) sp(b, s), numeric(1)), paste(fed, "biomass")),
+    setNames(vapply(fed, function(s) sp(k, s), numeric(1)), paste(fed, "catch")),
+    "Federally managed reef fish biomass" = sum(vapply(fed, function(s) sp(b, s), numeric(1))),
+    "Federally managed reef fish catch"   = sum(vapply(fed, function(s) sp(k, s), numeric(1))),
+    "Fishery revenue" = S$results$Total_Revenue[S$results$run == run][1],
+    "Shannon diversity (H')" = H, "Evenness (Pielou J')" = H / log(length(p)), "Simpson diversity (1 - D)" = 1 - sum(p^2))
+}
+M <- sapply(runs, function(r) metrics(r$run)); colnames(M) <- vapply(runs, `[[`, "", "run")
+pctM <- 100 * (M[, -1, drop = FALSE] - M[, 1]) / M[, 1]
+pctM[!is.finite(pctM)] <- NA
+write.csv(data.frame(metric = rownames(M), M, pctM, check.names = FALSE, row.names = NULL),
+          file.path(out, "ssus_metrics.csv"), row.names = FALSE)
+run_label <- function(r) if (identical(r$cand$halo, "rule")) "Module\nrule" else paste0(format(r$cand$halo_m, big.mark = ","), " m")
+ws <- runs[-1]
+ord <- order(vapply(ws, function(r) if (identical(r$cand$halo, "rule")) Inf else ls_num(r$cand$halo_m), numeric(1)))
+
+# Figure 2: change in biomass of every functional group (Scenario 2); federally managed reef fish marked
 png_both("ssus_group_change.png", 1400, 1100, function() {
   b <- tab[tab$measure == "Annual_Average_Biomass", ]
   pc <- b[[paste0(runs[[2]]$run, "_pct")]]
@@ -141,26 +117,37 @@ png_both("ssus_group_change.png", 1400, 1100, function() {
   b <- b[keep, ]; pc <- pc[keep]
   o <- order(pc); b <- b[o, ]; pc <- pc[o]
   if (length(pc) > 30) { sel <- c(head(seq_along(pc), 15), tail(seq_along(pc), 15)); b <- b[sel, ]; pc <- pc[sel] }
+  is_fed <- vapply(tolower(b$group), function(g) any(vapply(fed, function(s) grepl(s, g, fixed = TRUE), logical(1))), logical(1))
   par(mar = c(4, 13, 2, 1))
-  barplot(pc, names.arg = b$group, horiz = TRUE, las = 1, cex.names = 0.7, border = NA,
-          col = ifelse(pc > 0, "#2a78d6", "#eb6834"), xlab = "% change in biomass vs status quo (last 5 years)",
-          main = "Scenario 2: change in biomass by functional group")
+  bp <- barplot(pc, names.arg = ifelse(is_fed, paste0(b$group, " *"), b$group), horiz = TRUE, las = 1, cex.names = 0.7,
+                border = NA, col = ifelse(pc > 0, "#2a78d6", "#eb6834"),
+                xlab = "% change in biomass vs status quo (last 5 years)", main = "Scenario 2: change in biomass by functional group")
   abline(v = 0, col = "gray50", lty = 2)
+  mtext("* federally managed reef fish", side = 1, line = 2.8, adj = 1, cex = 0.7, col = "gray30")
 })
-# Red snapper adult biomass through time
-png_both("ssus_red_snapper.png", 1400, 800, function() {
-  ts <- lapply(runs, function(r) read_all(r$run, "Annual_Average_Biomass"))
-  col <- grep("red snapper adult", tolower(names(ts[[1]])))[1]
-  if (is.na(col)) return(invisible())
-  yl <- range(unlist(lapply(ts, function(d) d[[col]])), na.rm = TRUE)
-  plot(ts[[1]]$Year, ts[[1]][[col]], type = "l", lwd = 2, col = "gray30", ylim = yl, xlab = "Model year",
-       ylab = "Red snapper (adult) biomass (t/km2)", main = "Red snapper adult biomass")
-  d0 <- suppressWarnings(as.numeric(substr(P$layers$date[P$layers$name == cfg$layers$structure_layer][1], 1, 4)))
-  if (is.finite(d0)) { abline(v = d0, col = "gray50", lty = 3); mtext("reef maps take effect", 3, 0.2, at = d0, cex = 0.7, col = "gray40") }
-  lines(ts[[2]]$Year, ts[[2]][[col]], lwd = 2, col = "#2a78d6")
-  lines(ts[[3]]$Year, ts[[3]][[col]], lwd = 2, lty = 2, col = "#eb6834")
-  legend("topleft", c("Status quo", "Scenario 2: wreck, 500 m halo", "Sensitivity: solver halo rule"),
-         col = c("gray30", "#2a78d6", "#eb6834"), lty = c(1, 1, 2), lwd = 2, bty = "n", cex = 0.8)
+
+# Figure 3: percent change of every metric (rows) for each halo radius (columns)
+png_both("ssus_metrics.png", 1500, 1500, function() {
+  X <- pctM[, ord, drop = FALSE]
+  labs <- vapply(ws[ord], run_label, "")
+  lim <- max(abs(X), 1e-9, na.rm = TRUE)
+  pal <- colorRampPalette(c("#b2182b", "#ef8a62", "#fddbc7", "#f7f7f7", "#d1e5f0", "#67a9cf", "#2166ac"))(101)
+  idx <- function(v) pmin(101, pmax(1, round((v / lim + 1) * 50) + 1))
+  nr <- nrow(X); nc <- ncol(X)
+  par(mar = c(1, 17, 7, 2))
+  plot(NA, xlim = c(0.5, nc + 0.5), ylim = c(nr + 0.5, 0.5), xaxt = "n", yaxt = "n", xlab = "", ylab = "", bty = "n")
+  title("Change from the status quo (%), last 5 model years", line = 5)
+  for (r in seq_len(nr)) for (c in seq_len(nc)) {
+    v <- X[r, c]
+    rect(c - 0.5, r - 0.5, c + 0.5, r + 0.5, col = if (is.na(v)) "gray90" else pal[idx(v)], border = "white")
+    text(c, r, if (is.na(v)) "-" else formatC(v, format = "fg", digits = 2), cex = 0.6)
+  }
+  axis(3, at = seq_len(nc), labels = labs, tick = FALSE, cex.axis = 0.75, line = -0.8, padj = 0)
+  axis(2, at = seq_len(nr), labels = rownames(X), las = 1, tick = FALSE, cex.axis = 0.7)
+  abline(h = c(8.5, 16.5, 19.5), col = "gray40", lwd = 1)
+  mtext("Halo radius around the wreck", side = 3, line = 2.6, cex = 0.85)
 })
-ls_log(S, sprintf("SS United States scenario finished. Results: %s", out))
-cat("\nResults in", out, "\nFigures in", figs, "\n")
+cat(sprintf("\nWreck cell %d: reef cover %.3f (status quo) ->", cell, P$struct0[cell]),
+    paste(vapply(runs[-1], function(r) sprintf("%s %.3f", if (identical(r$cand$halo, "rule")) "module rule" else
+      paste0(r$cand$halo_m, " m"), r$cand$layers$structure[cell]), ""), collapse = "; "), "\n")
+cat("Results in", out, "\nFigures in", figs, "\n")

@@ -284,6 +284,73 @@ ls_template_run_settings <- function(template) {
   )
 }
 
+# Strategy "structure": a single large structure at a known position, treated as one unit with its
+# own footprint and relief. halo = "fixed": the structure's footprint plus a fixed halo of halo_m
+# (area = length x beam + 2 (length + beam) halo + pi halo^2); "rule": the module rule (halo grows
+# with every neighbouring reef cell). sensitivity = TRUE also runs each fixed radius in
+# sensitivity_radii and the other halo option.
+ls_structure_presets <- function() {
+  list(
+    "SS United States" = list(
+      name = "SS United States", lat = 30 + 7.148 / 60, lon = -(86 + 46.755 / 60),
+      length_m = 302, beam_m = 31, relief_m = 37, cost_usd = 10.1e6, halo = "fixed", halo_m = 500,
+      # Sensitivity radii from the literature: 0 m = the hull alone; 30 m = fish density and foraging
+      # halo around large Gulf artificial reefs (density 16-fold lower at 30 m, Boswell et al. 2010;
+      # soft-sediment halo ~30-40 m, Reeds et al. 2018); 80 m = red snapper mean distance from reefs
+      # + 1 SD (34.5 +/- 44.0 m, Williams-Grove & Szedlmayer 2016). 500 m = the radius used for every
+      # existing reef in the status quo.
+      sensitivity = TRUE, sensitivity_radii = c(0, 30, 80),
+      note = paste("Ocean liner (1952), scuttled by Okaloosa County, FL, on 11 Nov 2026 about 22 nmi SW of Destin",
+                   "in ~55 m, sitting upright with its upper decks ~18 m below the surface. Position: proposed",
+                   "deployment site (the as-built survey may differ slightly)."))
+  )
+}
+
+# The candidate for one structure: layers built directly (ls_apply_candidate returns them as is)
+ls_structure_candidate <- function(P, spec, halo = spec$halo %||% "fixed", radius = spec$halo_m) {
+  cell <- terra::cellFromXY(P$template, cbind(ls_num(spec$lon), ls_num(spec$lat)))
+  if (is.na(cell) || is.na(P$depth[cell]) || !P$water[cell]) stop("The structure's position is not on a water cell of the model grid.")
+  I <- P$cfg$install
+  I$unit_footprint_m2 <- ls_num(spec$length_m, 0) * ls_num(spec$beam_m, 0)
+  I$unit_height_m     <- ls_num(spec$relief_m, I$unit_height_m)
+  I$halo_base_m       <- ls_num(radius, 500)
+  P2 <- P; P2$cfg$install <- I
+  base <- list(kind = "random", install = cell, modules = 1, decom = integer(0))
+  L <- ls_apply_candidate(P2, base)
+  if (!identical(halo, "rule")) {
+    before <- P$struct0[cell]
+    len <- ls_num(spec$length_m, 0); wid <- ls_num(spec$beam_m, 0); h <- I$halo_base_m
+    area <- len * wid + 2 * (len + wid) * h + pi * h^2          # footprint buffered by the halo
+    new <- ls_poisson_cover(before, area / P$cell_area_m2[cell], ls_num(I$max_reef_fraction, 1))
+    L$structure[cell] <- new
+    if (!identical(I$displacement, "none")) {
+      room0 <- max(1e-12, 1 - before)
+      for (h in names(L$habitats)) L$habitats[[h]][cell] <- P$hab0[[h]][cell] * max(0, (room0 - (new - before)) / room0)
+    }
+    L$metrics$mean_capacity <- new
+  }
+  cost <- ls_num(spec$cost_usd, 0)
+  list(kind = "random", install = cell, modules = 1, decom = integer(0), install_cost = cost, decom_cost = 0,
+       budget_drawn = cost, feasible = TRUE, note = "", layers = L, structure = spec$name %||% "structure",
+       halo = if (identical(halo, "rule")) "rule" else "fixed", halo_m = ls_num(radius, 500))
+}
+
+# The structure runs of a session: the main option, then (sensitivity) each other fixed radius and the
+# other halo option; suffix names the run
+ls_structure_variants <- function(spec) {
+  main_rule <- identical(spec$halo, "rule")
+  r0 <- ls_num(spec$halo_m, 500)
+  v <- list(list(halo = if (main_rule) "rule" else "fixed", radius = r0, suffix = ""))
+  if (isTRUE(spec$sensitivity)) {
+    radii <- suppressWarnings(as.numeric(unlist(spec$sensitivity_radii)))
+    radii <- sort(unique(radii[is.finite(radii) & radii >= 0]))
+    if (!main_rule) radii <- setdiff(radii, r0) else radii <- unique(c(r0, radii))
+    for (r in radii) v[[length(v) + 1]] <- list(halo = "fixed", radius = r, suffix = sprintf("_halo_%gm", r))
+    if (!main_rule) v[[length(v) + 1]] <- list(halo = "rule", radius = r0, suffix = "_module_rule_halo")
+  }
+  v
+}
+
 ls_default_config <- function(repo_root) {
   models <- ls_discover_models(repo_root)
   m      <- if (nrow(models)) models[1, ] else NULL
@@ -320,15 +387,19 @@ ls_default_config <- function(repo_root) {
       reef_baseline     = "auto",  # auto: build existing reef cover from reeflocations.csv when present
                                    # (as structure_optimization.R); map: use the structure map as is
       baseline_fill_map = "structures_init.asc", # cells with reef here, in the first columns, get
-      baseline_fill_cols = 19,                    # the mean coverage of the CSV cells (the Alabama
-                                                  # reef zone, which has no point data)
+      baseline_fill_cols = 19,                    # the mean coverage of the CSV cells (the western
+                                                  # zone, which has no public point data)
+      baseline_zone_map = "structures_supplement_cover.asc", # if present: per-cell cover of that zone
+                                                     # (R/build_supplementary_reef_cover.R), used instead
       existing_cover    = "auto"   # auto: keep fractional maps, give presence (0/1) maps one module's cover;
                                    # as_mapped: keep values; one_module: one module's cover per structure cell
     ),
     strategy = list(
-      type          = "install",  # install | decommission | mixed
+      type          = "install",  # install | decommission | mixed | structure (one specific structure)
       shared_budget = FALSE        # mixed only: decommissioning spends from the installation budget
     ),
+    # Strategy "structure": one specific structure (e.g. a scuttled ship) compared with the status quo
+    structure = ls_structure_presets()[["SS United States"]],
     # Reef modules (structure_optimization.R reef_params): standard prefab concrete modules
     install = list(
       budget                = 6000000, # each scenario draws a random budget up to this (USD)
@@ -390,7 +461,8 @@ ls_default_config <- function(repo_root) {
       max_retries       = 50
     ),
     econ = ls_default_econ(),
-    objectives = ls_default_objectives()
+    objectives = ls_default_objectives(),
+    display = list(map_area = "all")   # maps show "all" of the model area or "florida" only
   )
 }
 
@@ -445,24 +517,19 @@ ls_read_reef_csv <- function(csv) {
 
 # Baseline reef cover (fn.generate_baseline_map in structure_optimization.R): each reef covers a halo
 # of radius halo_m; a cell's value is the share of its 10 m sub-grid inside any halo of its reefs.
-# Cells with reef in fill_map within the first fill_cols columns (the Alabama zone, no point data)
+# Cells with reef in fill_map within the first fill_cols columns (the western zone, no public point data)
 # get the mean coverage of the CSV cells to their east. Land and cells excluded (< 0.5) are set to 0.
 # Returns values in the template's cell order. Cached, because the preview rebuilds the problem often.
 ls_baseline_cache <- new.env()
-ls_reef_baseline <- function(csv, template, halo_m = 500, fill_map = NA, fill_cols = 19, excl_file = NA) {
-  key <- paste(csv, file.mtime(csv), halo_m, fill_map, if (!is.na(fill_map)) file.mtime(fill_map),
-               fill_cols, excl_file, if (!is.na(excl_file)) file.mtime(excl_file),
-               paste(as.vector(ext(template)), collapse = ","), nrow(template), ncol(template))
-  if (!is.null(ls_baseline_cache[[key]])) return(ls_baseline_cache[[key]])
-
-  pts  <- ls_read_reef_csv(csv)
+# Share of each cell covered by halos of `halo_m` around structures at lon/lat (10 m sub-grid);
+# returned bottom row first, as a matrix [row from bottom, column]
+ls_halo_cover <- function(lon, lat, template, halo_m = 500, sub = 10) {
   nr <- nrow(template); nc <- ncol(template)
   x0 <- xmin(template); y0 <- ymin(template); cs <- res(template)[1]
-  cx <- floor((pts$lon - x0) / cs); cy <- floor((pts$lat - y0) / cs)   # cy counts rows from the bottom
-  ok <- cx >= 0 & cx < nc & cy >= 0 & cy < nr
-  pts <- pts[ok, ]; cx <- cx[ok]; cy <- cy[ok]
+  cx <- floor((lon - x0) / cs); cy <- floor((lat - y0) / cs)            # cy counts rows from the bottom
+  ok <- !is.na(cx) & !is.na(cy) & cx >= 0 & cx < nc & cy >= 0 & cy < nr
+  lon <- lon[ok]; lat <- lat[ok]; cx <- cx[ok]; cy <- cy[ok]
   cov <- matrix(0, nr, nc)                                             # [cy + 1, cx + 1], bottom row first
-  sub <- 10
   for (k in unique(cy * nc + cx)) {
     j <- which(cy * nc + cx == k); y <- cy[j[1]]; x <- cx[j[1]]
     lat_rad <- (y0 + y * cs) * pi / 180
@@ -472,8 +539,8 @@ ls_reef_baseline <- function(csv, template, halo_m = 500, fill_map = NA, fill_co
     hit <- matrix(FALSE, gh, gw)
     r <- halo_m / sub
     for (i in j) {
-      px <- (pts$lon[i] - (x0 + x * cs)) * m_lon / sub + 1
-      py <- (pts$lat[i] - (y0 + y * cs)) * m_lat / sub + 1
+      px <- (lon[i] - (x0 + x * cs)) * m_lon / sub + 1
+      py <- (lat[i] - (y0 + y * cs)) * m_lat / sub + 1
       cols <- max(1, ceiling(px - r)):min(gw, floor(px + r))
       rows <- max(1, ceiling(py - r)):min(gh, floor(py + r))
       if (length(cols) && length(rows) && min(cols) <= max(cols) && min(rows) <= max(rows)) {
@@ -483,12 +550,36 @@ ls_reef_baseline <- function(csv, template, halo_m = 500, fill_map = NA, fill_co
     }
     cov[y + 1, x + 1] <- sum(hit) / (gw * gh)
   }
+  attr(cov, "n_points") <- length(lon)
+  cov
+}
+
+# zone_map: per-cell cover for the first fill_cols columns (the western zone, built from structure
+# positions that cannot be published; see R/build_supplementary_reef_cover.R). Without it those
+# columns get the mean cover of the CSV cells wherever fill_map has reef.
+ls_reef_baseline <- function(csv, template, halo_m = 500, fill_map = NA, fill_cols = 19, excl_file = NA, zone_map = NA) {
+  key <- paste(csv, file.mtime(csv), halo_m, fill_map, if (!is.na(fill_map)) file.mtime(fill_map),
+               fill_cols, excl_file, if (!is.na(excl_file)) file.mtime(excl_file),
+               zone_map, if (!is.na(zone_map)) file.mtime(zone_map),
+               paste(as.vector(ext(template)), collapse = ","), nrow(template), ncol(template))
+  if (!is.null(ls_baseline_cache[[key]])) return(ls_baseline_cache[[key]])
+
+  pts  <- ls_read_reef_csv(csv)
+  nr <- nrow(template); nc <- ncol(template)
+  cov <- ls_halo_cover(pts$lon, pts$lat, template, halo_m)
+  n_reefs <- attr(cov, "n_points")
   vals <- as.vector(t(cov[nr:1, , drop = FALSE]))                     # to template cell order (top row first)
 
   fill_cols <- min(max(0, fill_cols), nc - 1)
   east <- cov[, (fill_cols + 1):nc]
   mean_cov <- if (any(east > 0)) mean(east[east > 0]) else NA
-  if (!is.na(fill_map) && !is.na(mean_cov) && fill_cols > 0) {
+  zone <- NA_character_
+  if (!is.na(zone_map) && fill_cols > 0) {
+    zv <- ls_read_layer(zone_map, template); zv[is.na(zv) | zv < 0] <- 0
+    col <- (seq_along(vals) - 1) %% nc + 1
+    vals[col <= fill_cols] <- pmin(1, zv[col <= fill_cols])
+    zone <- basename(zone_map)
+  } else if (!is.na(fill_map) && !is.na(mean_cov) && fill_cols > 0) {
     fm <- ls_read_layer(fill_map, template); fm[is.na(fm)] <- 0
     col <- (seq_along(vals) - 1) %% nc + 1
     vals[col <= fill_cols & fm > 0] <- mean_cov
@@ -499,7 +590,7 @@ ls_reef_baseline <- function(csv, template, halo_m = 500, fill_map = NA, fill_co
     ex <- ls_read_layer(excl_file, template); ex[is.na(ex)] <- 0
     vals[ex < 0.5] <- 0
   }
-  attr(vals, "n_reefs") <- nrow(pts); attr(vals, "mean_cover") <- mean_cov
+  attr(vals, "n_reefs") <- n_reefs; attr(vals, "mean_cover") <- mean_cov; attr(vals, "zone_map") <- zone
   ls_baseline_cache[[key]] <- vals
   vals
 }
@@ -699,10 +790,12 @@ ls_build_problem <- function(cfg, session_dir = NULL, recover = TRUE) {
   if (!is.na(baseline_csv)) {
     excl_f <- pristine_file(file.path(inputs_dir, I$exclusions_file %||% "exclusions.asc"))
     fill_f <- pristine_file(file.path(inputs_dir, L$baseline_fill_map %||% "structures_init.asc"))
+    zone_f <- pristine_file(file.path(inputs_dir, L$baseline_zone_map %||% "structures_supplement_cover.asc"))
     struct0 <- ls_reef_baseline(baseline_csv, template, ls_num(I$halo_base_m, 500),
                                 if (file.exists(fill_f)) fill_f else NA_character_,
                                 ls_num(L$baseline_fill_cols, 19),
-                                if (file.exists(excl_f)) excl_f else NA_character_)
+                                if (file.exists(excl_f)) excl_f else NA_character_,
+                                if (file.exists(zone_f)) zone_f else NA_character_)
   }
   raw_hab <- setNames(lapply(natural, function(h) ls_read_layer(pristine_file(used$file[used$name == h]), template, "bilinear")), natural)
 
@@ -793,7 +886,7 @@ ls_problem_summary <- function(P) {
   uf <- P$cap_increment[P$install_valid]
   dc <- P$decom_cost[P$decom_eligible]
   rng <- function(x, f) if (length(x)) { r <- range(x); if (diff(r) < 1e-9 * max(1, abs(r[1]))) f(r[1]) else paste(f(r[1]), "-", f(r[2])) } else "-"
-  data.frame(
+  out <- data.frame(
     item = c("Grid (rows x cols)", "Water cells", "Pristine maps", "Existing reefs from", "Existing structure cells",
              "Existing structure cover (min - max of cell)", "Cells eligible for modules",
              "Cost per module", "Cell cover from one module", "Budget per scenario",
@@ -802,9 +895,10 @@ ls_problem_summary <- function(P) {
       sprintf("%d x %d", P$nr, P$nc), sum(P$water),
       if (is.null(P$pristine_dir)) "Inputs folder" else basename(P$pristine_dir),
       if (is.na(P$baseline_csv %||% NA)) "structure map" else
-        sprintf("%s (%d reefs in the grid, %s halo; fill cover %s)", basename(P$baseline_csv),
+        sprintf("%s (%d reefs in the grid, %s halo); western zone: %s", basename(P$baseline_csv),
                 attr(P$struct0, "n_reefs") %||% 0L, paste0(ls_num(I$halo_base_m, 500), " m"),
-                ls_pct(attr(P$struct0, "mean_cover") %||% NA)),
+                if (!is.na(attr(P$struct0, "zone_map") %||% NA)) attr(P$struct0, "zone_map") else
+                  paste("mean Florida cover", ls_pct(attr(P$struct0, "mean_cover") %||% NA))),
       sum(P$struct0 > 0),
       if (any(P$struct0 > 0)) paste(ls_pct(min(P$struct0[P$struct0 > 0])), "-", ls_pct(max(P$struct0))) else "-",
       length(P$install_valid),
@@ -817,6 +911,22 @@ ls_problem_summary <- function(P) {
     ),
     stringsAsFactors = FALSE
   )
+  if (!identical(P$cfg$strategy$type, "structure")) return(out)
+  # Strategy "structure": the module and removal rows do not apply; describe the structure instead
+  sp <- P$cfg$structure
+  out <- out[out$item %in% c("Grid (rows x cols)", "Water cells", "Pristine maps", "Existing reefs from",
+                             "Existing structure cells", "Existing structure cover (min - max of cell)"), ]
+  extra <- tryCatch({
+    fx <- ls_structure_candidate(P, sp, "fixed"); ru <- ls_structure_candidate(P, sp, "rule")
+    cell <- fx$install; rc <- terra::rowColFromCell(P$template, cell)
+    vs <- ls_structure_variants(sp)
+    covers <- vapply(vs, function(v) sprintf("%s %s", if (v$halo == "rule") "module rule" else sprintf("%g m", v$radius),
+                                            ls_pct(ls_structure_candidate(P, sp, v$halo, v$radius)$layers$structure[cell])), "")
+    c(sprintf("%s: %.0f x %.0f m, %.0f m relief, %s", sp$name, ls_num(sp$length_m), ls_num(sp$beam_m), ls_num(sp$relief_m), ls_usd(ls_num(sp$cost_usd, 0))),
+      sprintf("cell %d (row %d, column %d), depth %.0f m", cell, rc[1], rc[2], P$depth[cell]),
+      sprintf("%s (status quo) -> %s", ls_pct(P$struct0[cell]), paste(covers, collapse = "; ")))
+  }, error = function(e) c(sp$name %||% "structure", conditionMessage(e), "-"))
+  rbind(out, data.frame(item = c("Structure", "Position on the grid", "Reef cover in its cell"), value = extra, stringsAsFactors = FALSE))
 }
 
 # Candidate Generation ----
@@ -938,6 +1048,7 @@ ls_check_candidate <- function(P, cand) {
 ls_generate_candidate <- function(P, kind = "random", parent = NULL) {
   cfg  <- P$cfg
   type <- cfg$strategy$type
+  if (identical(type, "structure") && kind != "baseline_none") return(ls_structure_candidate(P, cfg$structure))
   do_i <- type %in% c("install", "mixed")
   do_d <- type %in% c("decommission", "mixed")
   inst_budget  <- ls_limit(cfg$install$budget)
@@ -971,6 +1082,7 @@ ls_generate_candidate <- function(P, kind = "random", parent = NULL) {
 # Habitat Layer Construction ----
 
 ls_apply_candidate <- function(P, cand) {
+  if (!is.null(cand$layers)) return(cand$layers)   # built elsewhere (strategy "structure")
   I <- P$cfg$install; D <- P$cfg$decom
   s    <- P$struct0
   habs <- P$hab0
@@ -1392,7 +1504,8 @@ ls_new_session <- function(cfg, repo_root) {
   ls_save_config(cfg, file.path(S$session_dir, "solver_config.json"))
   if (!isTRUE(cfg$search$dry_run)) ls_save_settings(repo_root, cfg)
 
-  S$total_runs <- round(ls_num(cfg$search$iterations, 100)) + 1   # + the status quo run
+  S$total_runs <- if (identical(cfg$strategy$type, "structure")) 1 + length(ls_structure_variants(cfg$structure)) else
+    round(ls_num(cfg$search$iterations, 100)) + 1                   # + the status quo run
   S$i       <- 0
   S$results <- NULL
   S$cands   <- list()
@@ -1532,6 +1645,17 @@ ls_next_job <- function(S) {
     if (cfg$search$algorithm == "evolutionary" && n_done >= ls_num(cfg$search$warmup, 0) && !is.null(ls_pick_parent(S))) "evolutionary" else "random"
   }
   cand <- NULL
+  if (identical(cfg$strategy$type, "structure") && kind != "baseline_none") {
+    sp <- cfg$structure
+    vs <- ls_structure_variants(sp)
+    S$structure_k <- (S$structure_k %||% 0) + 1
+    v <- vs[[min(length(vs), S$structure_k)]]
+    cand <- ls_structure_candidate(S$P, sp, v$halo, v$radius)
+    run_name <- sprintf("Run_%04d_%s%s", idx, gsub("[^A-Za-z0-9]+", "_", sp$name %||% "Structure"), v$suffix)
+    S$cands[[run_name]] <- cand
+    return(list(idx = idx, run = run_name, kind = kind, cand = cand,
+                run_dir = file.path(S$session_dir, run_name), started = Sys.time()))
+  }
   for (attempt in seq_len(max(1, ls_num(cfg$search$max_retries, 50)))) {
     cand <- ls_generate_candidate(S$P, kind, if (kind == "evolutionary") ls_pick_parent(S) else NULL)
     if (kind == "baseline_none") break
@@ -1796,6 +1920,39 @@ ls_check_run <- function(S, job, obj) {
   }
 }
 
+# Change in every functional group's biomass and catch (mean of the last N years) for each finished
+# run, relative to the status quo; written as group_changes.csv at the end of a session
+ls_group_changes <- function(S) {
+  df <- S$results
+  if (is.null(df)) return(NULL)
+  sq <- df$run[df$kind == "baseline_none" & df$finished %in% TRUE][1]
+  others <- df$run[df$kind != "baseline_none" & df$kind != "probe" & df$finished %in% TRUE]
+  if (is.na(sq) || !length(others)) return(NULL)
+  last_n <- max(1, round(ls_num(S$cfg$search$eval_last_n, 5)))
+  out <- list()
+  for (m in c("Annual_Average_Biomass", "Annual_Average_Catch")) {
+    rd <- function(run) {
+      d <- ls_read_ewe_csv(file.path(S$session_dir, run), m)
+      if (is.null(d)) return(NULL)
+      yr <- suppressWarnings(as.numeric(as.character(d[[1]])))
+      rows <- if (any(is.finite(yr))) which(yr >= max(yr, na.rm = TRUE) - (last_n - 1)) else nrow(d)
+      vapply(d[-1], function(v) mean(suppressWarnings(as.numeric(as.character(v)))[rows], na.rm = TRUE), numeric(1))
+    }
+    b <- rd(sq)
+    if (is.null(b)) next
+    res <- data.frame(measure = m, group = names(b), status_quo = unname(b), stringsAsFactors = FALSE)
+    for (r in others) {
+      v <- rd(r)
+      if (is.null(v)) next
+      res[[r]] <- unname(v[res$group])
+      res[[paste0(r, "_pct")]] <- ifelse(res$status_quo > 0, 100 * (res[[r]] - res$status_quo) / res$status_quo, NA)
+    }
+    out[[m]] <- res
+  }
+  if (!length(out)) return(NULL)
+  do.call(rbind, out)
+}
+
 # Kill any running console, put pristine maps back and remove the lock
 ls_close_session <- function(S, job = NULL) {
   if (isTRUE(S$closed)) return(invisible(NULL))
@@ -1812,7 +1969,12 @@ ls_close_session <- function(S, job = NULL) {
     dir.create(best_dir, showWarnings = FALSE)
     file.copy(list.files(best$map_dir, full.names = TRUE), best_dir, overwrite = TRUE)
     ls_log(S, sprintf("Best run: %s | score %.3f | cost %s", best$run, best$Composite_Score, ls_usd(best$total_cost)))
-    fq <- tryCatch(ls_write_cell_frequency(S, 10), error = function(e) NULL)
+    gc <- if (!isTRUE(S$cfg$search$dry_run)) tryCatch(ls_group_changes(S), error = function(e) NULL)
+    if (!is.null(gc)) {
+      write.csv(gc, file.path(S$session_dir, "group_changes.csv"), row.names = FALSE)
+      ls_log(S, "Change in every functional group's biomass and catch saved to group_changes.csv.")
+    }
+    fq <- if (!identical(S$cfg$strategy$type, "structure")) tryCatch(ls_write_cell_frequency(S, 10), error = function(e) NULL)
     if (!is.null(fq)) ls_log(S, sprintf("Cell frequency (top and bottom 10%%: %d of %d runs each) saved to Cell_Frequency.", fq$n_group, fq$n_runs))
 
     roi <- S$results[S$results$Best_ROI %in% TRUE, ]
@@ -1858,7 +2020,15 @@ ls_new_col      <- "#eb6834"
 ls_removed_col  <- "#d55181"
 ls_decom_ok_col <- "#8a8a8a"
 
-ls_plot_layout <- function(P, cand = NULL, main = "", show_eligible = TRUE) {
+# Longitude range shown on maps: the whole model area, or only Florida waters (east of the first
+# baseline_fill_cols columns)
+ls_map_xlim <- function(P, area = P$cfg$display$map_area %||% "all") {
+  if (!identical(area, "florida")) return(NULL)
+  e <- as.vector(ext(P$template))
+  c(e[1] + ls_num(P$cfg$layers$baseline_fill_cols, 19) * res(P$template)[1], e[2])
+}
+
+ls_plot_layout <- function(P, cand = NULL, main = "", show_eligible = TRUE, xlim = ls_map_xlim(P)) {
   e  <- as.vector(ext(P$template))
   dx <- (e[2] - e[1]) / P$nc
   dy <- (e[4] - e[3]) / P$nr
@@ -1875,10 +2045,11 @@ ls_plot_layout <- function(P, cand = NULL, main = "", show_eligible = TRUE) {
   op <- par(mar = c(3.4, 3, 2, 1), mgp = c(1.8, 0.5, 0))
   on.exit(par(op))
   # Shrink the plot region to the map's true shape (instead of asp, which pads with blank space)
-  ratio <- diff(e[3:4]) / (diff(e[1:2]) * cos(mean(e[3:4]) * pi / 180))
+  xr <- if (is.null(xlim)) e[1:2] else xlim
+  ratio <- diff(e[3:4]) / (diff(xr) * cos(mean(e[3:4]) * pi / 180))
   pin <- par("pin")
   par(pin = if (pin[1] * ratio <= pin[2]) c(pin[1], pin[1] * ratio) else c(pin[2] / ratio, pin[2]))
-  image(xs, ys, grid(bg), col = ls_bg_colors, breaks = c(0.5, 1.5, 2.5, 3.5),
+  image(xs, ys, grid(bg), col = ls_bg_colors, breaks = c(0.5, 1.5, 2.5, 3.5), xlim = xr,
         xlab = "Longitude", ylab = "Latitude", main = main, useRaster = TRUE, xaxs = "i", yaxs = "i")
   if (any(!is.na(cover))) {
     image(xs, ys, grid(cover), col = ls_cover_colors, breaks = ls_cover_breaks, add = TRUE, useRaster = TRUE)
@@ -1997,7 +2168,7 @@ ls_core_colors <- c(top = "#2a78d6", bottom = "#eb6834", both = "#5c5c5c")
 
 # One map of the cells used by at least `cutoff` percent of the top runs (blue), of the bottom runs
 # (orange) or of both (gray)
-ls_plot_frequency <- function(P, top, bottom, cutoff = 50, pct = 10, main = "") {
+ls_plot_frequency <- function(P, top, bottom, cutoff = 50, pct = 10, main = "", xlim = ls_map_xlim(P)) {
   e  <- as.vector(ext(P$template))
   xs <- seq(e[1], e[2], length.out = P$nc + 1)
   ys <- seq(e[3], e[4], length.out = P$nr + 1)
@@ -2007,10 +2178,11 @@ ls_plot_frequency <- function(P, top, bottom, cutoff = 50, pct = 10, main = "") 
 
   op <- par(mar = c(3.4, 3, 2.4, 1), mgp = c(1.8, 0.5, 0))
   on.exit(par(op))
-  ratio <- diff(e[3:4]) / (diff(e[1:2]) * cos(mean(e[3:4]) * pi / 180))
+  xr <- if (is.null(xlim)) e[1:2] else xlim
+  ratio <- diff(e[3:4]) / (diff(xr) * cos(mean(e[3:4]) * pi / 180))
   pin <- par("pin")
   par(pin = if (pin[1] * ratio <= pin[2]) c(pin[1], pin[1] * ratio) else c(pin[2] / ratio, pin[2]))
-  image(xs, ys, grid(ifelse(P$water, 2, 1)), col = ls_bg_colors[1:2], breaks = c(0.5, 1.5, 2.5),
+  image(xs, ys, grid(ifelse(P$water, 2, 1)), col = ls_bg_colors[1:2], breaks = c(0.5, 1.5, 2.5), xlim = xr,
         xlab = "Longitude", ylab = "Latitude", main = main, useRaster = TRUE, xaxs = "i", yaxs = "i")
   if (any(!is.na(cls))) image(xs, ys, grid(cls), col = ls_core_colors, breaks = c(0.5, 1.5, 2.5, 3.5), add = TRUE, useRaster = TRUE)
   n <- vapply(1:3, function(k) sum(cls == k, na.rm = TRUE), numeric(1))
