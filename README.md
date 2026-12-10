@@ -1,6 +1,6 @@
 # OptimalEcospace
 
-OptimalEcospace turns the Ecospace console (Ecopath with Ecosim) into an optimisation tool for artificial-reef management. It places, removes or adds artificial structures in the habitat maps of a spatial ecosystem model, runs Ecospace for each layout, and scores every scenario against the status quo using the outcomes managers care about: red snapper biomass and catch, the other federally managed reef fish, and fishery revenue. The model included here covers the northern Gulf of Mexico (NGoM) shelf west of Panama City, Florida.
+OptimalEcospace turns the Ecospace console (Ecopath with Ecosim) into an optimisation tool for artificial-reef management. It places, removes or adds artificial structures in the habitat maps of a spatial ecosystem model, runs Ecospace for each layout, and scores every scenario against the status quo using the outcomes managers care about: the biomass and catch of each federally managed reef fish, community biodiversity, a penalty for invasive lionfish, and fishery revenue. The model included here covers the northern Gulf of Mexico (NGoM) shelf west of Panama City, Florida.
 
 The code needs three things: (1) an Ecospace model, (2) the Ecospace console (`EwEClientConsole.exe`, Windows), and (3) manager preferences that constrain where, how much and what kind of structure is allowed. The **Live Solver**, an app that runs in a web browser, wraps all three, so people who are not modellers can run and compare scenarios.
 
@@ -21,10 +21,10 @@ The code needs three things: (1) an Ecospace model, (2) the Ecospace console (`E
 
 ## How it works
 
-1. **Habitat maps.** Ecospace reads one artificial-structure layer and four natural seabed layers (gravel, mud, rock, sand) as the share of each cell occupied by that habitat. Existing reefs come from mapped deployments: each structure covers its footprint plus a 500 m halo, and overlapping halos are merged.
+1. **Habitat maps.** Ecospace reads one artificial-structure layer and four natural seabed layers (gravel, mud, rock, sand) as the share of each cell occupied by that habitat. Existing reefs come from mapped deployments: each structure covers a 500 m halo (overlapping halos are merged) plus its vertical side surface, from its recorded relief or, where none is recorded, a typical height for its type (modules, pyramids, vessels, piles of boulders or rubble, and so on).
 2. **Scenarios.** A scenario adds concrete reef modules, removes existing structures, or both. Natural habitat makes room for new reef (reef + natural habitat ≤ 1), and removed structure returns to natural habitat. Budgets, module costs, batch discounts, depth limits, exclusion zones and many other constraints follow `structure_optimization.R`.
 3. **Ecospace runs.** For every scenario the maps are written, Ecospace's spatial cache is cleared, and the console runs the model (30 years, reef effective from year 10). The original maps are always put back afterwards.
-4. **Scoring.** Each objective is averaged over the last five model years and compared with the status quo run. The weighted changes (each capped at ±100%) add up to a composite score. The solver also reports the Pareto front, the cost frontier, return on investment, and which grid cells keep appearing in the best and worst scenarios.
+4. **Scoring.** Each objective is averaged over the last five model years and compared with the status quo run. The default objectives form five themes of equal total weight: stock status (biomass of the eight federally managed reef fish in the model), fishery yield (their catch), biodiversity (Shannon, Pielou evenness, Simpson), lionfish (lower is better) and fishery revenue. The weighted changes (each capped at ±100%) add up to a composite score. The solver also reports the Pareto front, the cost frontier, return on investment, and which grid cells keep appearing in the best and worst scenarios.
 
 ## Live Solver
 
@@ -38,6 +38,8 @@ To start it, download **[OptimalEcospace-LiveSolver.zip](https://github.com/matt
 | Decommission existing structures | Removes a random set of existing structures (fully, or partially as with toppling) within a removal budget |
 | Mixed | Both, with a shared or separate budget |
 | Add a specific structure | Adds one structure at a known position, such as a scuttled ship, and compares it with the status quo (preset: SS United States) |
+
+By default every session also runs the SS United States (500 m halo) right after the status quo, so the wreck can be compared with module layouts on the same scores and costs. Costs are all-in, from planning to deployment: $4,500 per prefabricated module (NW Florida reef projects, 2026 dollars) and $12.47 million for the SS United States.
 
 **What you get**
 
@@ -58,14 +60,14 @@ To start it, download **[OptimalEcospace-LiveSolver.zip](https://github.com/matt
 
 ## Scenario: the SS United States
 
-The ocean liner SS United States (1952; 302 m long, 31 m beam) was scuttled by Okaloosa County, Florida, on 11 November 2026, about 22 nmi southwest of Destin. It sits upright in about 55 m of water, with its upper decks about 18 m below the surface, and is now the largest artificial reef in the world. The Live Solver's **Add a specific structure** strategy has it as a preset. The wreck is one structure with its own footprint, and its influence on the habitat map is a halo around the footprint: the distance at which fish perceive the structure. Fish use several senses to find prey and habitat, so the main run uses a 500 m halo, the radius of every existing reef in the model. Each sensitivity run uses the range of one sense, applied to every reef: a status quo with all existing reefs at that radius, then the wreck at the same radius, compared with that status quo.
+The ocean liner SS United States (1952; 302 m long, 31 m beam) was scuttled by Okaloosa County, Florida, on 11 November 2026, about 22 nmi southwest of Destin. It sits upright in about 55 m of water, with its upper decks about 18 m below the surface, and is now the largest artificial reef in the world. The Live Solver's **Add a specific structure** strategy has it as a preset. The wreck is one structure. Its habitat area is its footprint plus its vertical side surface (302 × 31 m and 37 m of relief: 9,362 m² of footprint and about 24,600 m² of sides), and its influence extends over a halo around the footprint: the distance at which fish perceive the structure. Fish use several senses to find prey and habitat, so the main run uses a 500 m halo, the radius of every existing reef in the model. Each sensitivity run uses the range of one sense, applied to every reef: a status quo with all existing reefs at that radius, then the wreck at the same radius, compared with that status quo.
 
 | Run | Halo (wreck and every existing reef) | Sense and source | Reef cover in the wreck's cell: status quo -> with the wreck |
 |---|---|---|---|
-| Scenario 2 | 500 m | several senses combined (the model's reef radius) | 35.6% -> 40.2% |
-| Sensitivity | 5 m | hearing via particle motion: below what most fish sense within a few metres of a reef (Kaplan & Mooney 2016) | 0.004% -> 0.09% |
-| Sensitivity | 30 m | sight: fish density 16-fold lower 30 m from a large Gulf artificial reef (Boswell et al. 2010) | 0.15% -> 0.36% |
-| Sensitivity | 1,000 m | hearing via sound pressure: reef choruses detectable hundreds to thousands of metres away | 81.0% -> 85.2% |
+| Scenario 2 | 500 m | several senses combined (the model's reef radius) | 35.6% -> 40.3% |
+| Sensitivity | 5 m | hearing via particle motion: below what most fish sense within a few metres of a reef (Kaplan & Mooney 2016) | 0.006% -> 0.25% |
+| Sensitivity | 30 m | sight: fish density 16-fold lower 30 m from a large Gulf artificial reef (Boswell et al. 2010) | 0.15% -> 0.52% |
+| Sensitivity | 1,000 m | hearing via sound pressure: reef choruses detectable hundreds to thousands of metres away | 81.0% -> 85.3% |
 
 Outcomes cover more than red snapper. Each run reports the biomass and catch of the eight federally managed reef fish (greater amberjack, gag, red grouper, red snapper, gray snapper, lane snapper, gray triggerfish, vermilion snapper), fishery revenue, the change in every functional group, and community biodiversity (Shannon H′, Pielou evenness, Simpson 1 − D). Run all eight with `Rscript R/Scenarios/ss_united_states.R`. The results tables and figures go to `Outputs/NGoM/` and `docs/figures/`, and will be added here once the model has been run with the Ecospace console.
 
