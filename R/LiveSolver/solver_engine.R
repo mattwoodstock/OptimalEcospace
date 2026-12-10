@@ -189,43 +189,50 @@ ls_find_console <- function(repo_root = NULL) {
 ls_fed_species <- c("greater amberjack", "gag", "red grouper", "red snapper",
                     "gray snapper", "lane snapper", "gray triggerfish", "vermilion snapper")
 
-# Objective library: everything a user can add from the app. The defaults (default = TRUE) are a
-# short list of outcomes to increase; the rest are offered in the app's "Add from list" menu.
+# Objective library: everything a user can add from the app. The defaults (default = TRUE) are what a
+# reef fish manager weighs: five themes of total weight 1 each, so that no theme dominates by the
+# number of its objectives - stock status (biomass of each federally managed reef fish in the model,
+# from the Gulf Reef Fish FMP), fishery yield (their catch), biodiversity (three indices of community
+# biomass), an invasive-species penalty (lionfish) and economics (fishery revenue). Totals of managed
+# biomass and catch are reported with weight 0 (they give pounds gained per module and per dollar).
 ls_objective_library <- function() {
   B <- "Annual_Average_Biomass"; C <- "Annual_Average_Catch"
   fed    <- paste(ls_fed_species, collapse = ", ")
   others <- paste(setdiff(ls_fed_species, "red snapper"), collapse = ", ")
-  o <- function(name, label, file, target, type, direction = "max", fleet = NA, default = FALSE)
+  n_fed  <- length(ls_fed_species)
+  o <- function(name, label, file, target, type, direction = "max", fleet = NA, default = FALSE, weight = 1)
     data.frame(name = name, label = label, file_pattern = file, target = target, type = type,
-               direction = direction, weight = 1, fleet = fleet, default = default, stringsAsFactors = FALSE)
+               direction = direction, weight = weight, fleet = fleet, default = default, stringsAsFactors = FALSE)
+  slug <- gsub("[^A-Za-z0-9]+", "_", tolower(trimws(ls_fed_species)))
+  lab  <- paste0(toupper(substring(ls_fed_species, 1, 1)), substring(ls_fed_species, 2))
   lib <- rbind(
-    o("RS_Biomass",        "Red snapper biomass",                         B, "red snapper adult", "species", default = TRUE),
-    o("RS_Catch",          "Red snapper catch",                           C, "red snapper adult", "species", default = TRUE),
-    o("Reef_Fish_Biomass", "Other managed reef fish biomass",             B, others, "species", default = TRUE),
+    do.call(rbind, lapply(seq_along(ls_fed_species), function(k)
+      o(paste0("FedSp_", slug[k], "_Biomass"), paste(lab[k], "biomass"), B, ls_fed_species[k], "species",
+        default = TRUE, weight = round(1 / n_fed, 4)))),
+    do.call(rbind, lapply(seq_along(ls_fed_species), function(k)
+      o(paste0("FedSp_", slug[k], "_Catch"), paste(lab[k], "catch"), C, ls_fed_species[k], "species",
+        default = TRUE, weight = round(1 / n_fed, 4)))),
+    o("Biodiversity",      "Shannon diversity H' of community biomass",   B, NA, "biodiversity", default = TRUE, weight = round(1 / 3, 4)),
+    o("Evenness",          "Pielou evenness J' of community biomass",     B, NA, "evenness",     default = TRUE, weight = round(1 / 3, 4)),
+    o("Simpson_Diversity", "Simpson diversity 1 - D of community biomass", B, NA, "simpson",     default = TRUE, weight = round(1 / 3, 4)),
+    o("Lionfish_Biomass",  "Lionfish biomass (invasive; lower is better)", B, "lionfish", "species", direction = "min", default = TRUE),
     o("Total_Revenue",     "Fishery revenue (catch x dockside price)",    C, NA, "revenue", default = TRUE),
+    o("Fed_Biomass",       "All federally managed reef fish biomass (reported)", B, fed, "species", default = TRUE, weight = 0),
+    o("Fed_Catch",         "All federally managed reef fish catch (reported)",   C, fed, "species", default = TRUE, weight = 0),
+    o("RS_Biomass",        "Red snapper adult biomass",                   B, "red snapper adult", "species"),
+    o("RS_Catch",          "Red snapper adult catch",                     C, "red snapper adult", "species"),
+    o("Reef_Fish_Biomass", "Other managed reef fish biomass",             B, others, "species"),
     o("Reef_Fish_Catch",   "Other managed reef fish catch",               C, others, "species"),
-    o("Fed_Biomass",       "All federally managed reef fish biomass",     B, fed, "species"),
-    o("Fed_Catch",         "All federally managed reef fish catch",       C, fed, "species"),
     o("Comm_Catch",        "Commercial catch of managed reef fish",       C, fed, "species", fleet = "commercial"),
     o("Rec_Catch",         "Recreational catch of managed reef fish",     C, fed, "species", fleet = "recreational"),
     o("Comm_Revenue",      "Commercial fishery revenue",                  C, NA, "revenue", fleet = "commercial"),
     o("Tot_Biomass",       "Total biomass (all groups)",                  B, NA, "sum"),
-    o("Tot_Catch",         "Total catch (all groups)",                    C, NA, "sum"),
-    o("Biodiversity",      "Biodiversity (Shannon index of biomass)",     B, NA, "biodiversity"),
-    o("Lionfish_Biomass",  "Lionfish biomass (invasive; lower is better)", B, "lionfish", "species", direction = "min")
+    o("Tot_Catch",         "Total catch (all groups)",                    C, NA, "sum")
   )
-  slug <- gsub("[^A-Za-z0-9]+", "_", tolower(trimws(ls_fed_species)))
-  for (k in seq_along(ls_fed_species)) {
-    sp <- ls_fed_species[k]; lab <- paste0(toupper(substring(sp, 1, 1)), substring(sp, 2))
-    lib <- rbind(lib,
-      o(paste0("FedSp_", slug[k], "_Biomass"), paste(lab, "biomass"), B, sp, "species"),
-      o(paste0("FedSp_", slug[k], "_Catch"),   paste(lab, "catch"),   C, sp, "species"))
-  }
   lib[!duplicated(lib$name), ]
 }
 
-# Default objectives: a short list of positives (red snapper biomass and catch, the other managed reef
-# fish, fishery revenue). More can be added from ls_objective_library() in the app.
+# Default objectives (see ls_objective_library); more can be added in the app
 ls_default_objectives <- function() {
   lib <- ls_objective_library()
   lib[lib$default, setdiff(names(lib), c("label", "default"))]
@@ -286,7 +293,8 @@ ls_template_run_settings <- function(template) {
 
 # Strategy "structure": a single large structure at a known position, treated as one unit with its
 # own footprint and relief. halo = "fixed": the structure's footprint plus a fixed halo of halo_m
-# (area = length x beam + 2 (length + beam) halo + pi halo^2); "rule": the module rule (halo grows
+# (area = length x beam + 2 (length + beam) halo + pi halo^2, plus the vertical side surface
+# 2 (length + beam) x usable relief); "rule": the module rule (halo grows
 # with every neighbouring reef cell). sensitivity = TRUE also runs each radius in sensitivity_radii;
 # with sensitivity_all_reefs every existing reef gets that radius too, in a status quo of its own,
 # and the structure is compared with it. sensitivity_rule adds a run with the module rule.
@@ -294,7 +302,9 @@ ls_structure_presets <- function() {
   list(
     "SS United States" = list(
       name = "SS United States", lat = 30 + 7.148 / 60, lon = -(86 + 46.755 / 60),
-      length_m = 302, beam_m = 31, relief_m = 37, cost_usd = 10.1e6, halo = "fixed", halo_m = 500,
+      # All-in cost: $13.47 M reported spend (purchase $1 M; towing, insurance, remediation, deployment
+      # and overruns $11.47 M; land-based museum $1 M) less the museum
+      length_m = 302, beam_m = 31, relief_m = 37, cost_usd = 12.47e6, halo = "fixed", halo_m = 500,
       # Halo = how far fish perceive the structure. Fish use several senses to find prey and habitat,
       # so the main run uses 500 m (the radius of every existing reef) and the sensitivity runs use
       # one sense each: 5 m = hearing through particle motion, which falls below what most fish
@@ -323,7 +333,10 @@ ls_structure_candidate <- function(P, spec, halo = spec$halo %||% "fixed", radiu
   if (!identical(halo, "rule")) {
     before <- P$struct0[cell]
     len <- ls_num(spec$length_m, 0); wid <- ls_num(spec$beam_m, 0); h <- I$halo_base_m
-    area <- len * wid + 2 * (len + wid) * h + pi * h^2          # footprint buffered by the halo
+    hv  <- ls_usable_relief(P$depth[cell], I)$usable_height_m   # relief, capped by depth - clearance
+    # Habitat area: the footprint buffered by the halo (planimetric) plus the structure's vertical side
+    # surface (perimeter x usable height), so that tall structures count the habitat their height adds
+    area <- len * wid + 2 * (len + wid) * h + pi * h^2 + 2 * (len + wid) * hv
     new <- ls_poisson_cover(before, area / P$cell_area_m2[cell], ls_num(I$max_reef_fraction, 1))
     L$structure[cell] <- new
     if (!identical(I$displacement, "none")) {
@@ -429,7 +442,11 @@ ls_default_config <- function(repo_root) {
       budget_min            = NA,      # smallest budget drawn (blank = the cost of one module)
       budget_sampling       = "uniform", # uniform | low (favour smaller budgets) | log (log-uniform)
       budget_skew           = 2,       # "low" only: 1 = uniform; higher = smaller budgets more often
-      unit_cost             = 2500,    # deployed cost per module (USD)
+      unit_cost             = 4500,    # all-in cost per module (USD, 2026): planning, permitting, fabrication,
+                                       # transport, deployment, monitoring and other project costs. NW Florida
+                                       # NRDA projects: FWC Phase III 2017-21, $11.46 M / 3,607 modules (~$3,200;
+                                       # ~$4,100 in 2026 USD); Destin-Fort Walton Beach 2024, $1.26 M / 279
+                                       # structures (~$4,500; ~$4,700 in 2026 USD)
       depth_cost_factor     = 0,       # > 0 makes deeper deployment cost more per module
       ref_depth_m           = 30,      # reference depth for the depth cost factor
       unit_footprint_m2     = 6,       # module base area
@@ -479,7 +496,9 @@ ls_default_config <- function(repo_root) {
       seed              = NA,
       dry_run           = !file.exists(console),
       eval_last_n       = 5,          # objectives are means over the last N years
-      roi_objective     = "RS_Catch",
+      roi_objective     = "Fed_Catch",
+      include_structure = TRUE,       # after the status quo, run the structure of "Add a specific structure"
+                                      # (default: the SS United States, 500 m halo), then the module scenarios
       revenue_objective = "Total_Revenue",
       max_retries       = 50
     ),
@@ -533,9 +552,85 @@ ls_read_reef_csv <- function(csv) {
   txt <- readLines(csv, warn = FALSE, encoding = "latin1")
   txt <- iconv(txt, "latin1", "UTF-8", sub = "")
   df  <- utils::read.csv(text = txt, skip = 2, check.names = FALSE, stringsAsFactors = FALSE)
+  num <- function(col) if (is.null(df[[col]])) rep(NA_real_, nrow(df)) else suppressWarnings(as.numeric(gsub("[^0-9.]", "", df[[col]])))
+  txtcol <- function(col) if (is.null(df[[col]])) rep("", nrow(df)) else as.character(df[[col]])
   lat <- suppressWarnings(as.numeric(df[["Lat (DD)"]])); lon <- suppressWarnings(as.numeric(df[["Long (DD)"]]))
   ok  <- !is.na(lat) & !is.na(lon)
-  data.frame(lat = lat[ok], lon = lon[ok])
+  ft <- 0.3048                                                          # Relief and Depth are in feet
+  data.frame(lat = lat[ok], lon = lon[ok], material = txtcol("Primary Material")[ok], description = txtcol("Description")[ok],
+             relief_m = num("Relief")[ok] * ft, depth_m = num("Depth")[ok] * ft, tons = num("Tons")[ok],
+             stringsAsFactors = FALSE)
+}
+
+# Vertical habitat of existing structures --------------------------------------------------------
+# A structure's habitat is its footprint (in its halo) plus its vertical side surface, which reef fish
+# and encrusting fauna use too. Side surface = units x perimeter x height. Height = recorded relief,
+# else the type's typical height, capped by the water depth. Perimeter comes from the type's typical
+# footprint (square), a vessel's length and beam (parsed from the description when given), or, for
+# piles of boulders, rubble or pipe, a footprint from the tonnage (tons / (bulk density x height)).
+# First matching pattern wins. Footprints and heights are typical published or manufacturer
+# dimensions where known and otherwise assumptions; edit them here.
+ls_structure_types <- data.frame(
+  pattern = c("\\btug", "barge", "vessel|ship|wreck|hull|yacht|trawler|boat|dredge|tanker|freighter|liner|ferry",
+              "boxcar|rail ?car", "army tank|m-60|\\btank\\b", "container", "\\bcars?\\b|vehicle|bus\\b", "airplane|aircraft|helicopter",
+              "25 ?ft.*pyramid", "tetrahedron|tetra\\b", "pyramid", "reef ?ball", "lindberg", "super reef",
+              "reefmaker|florida limestone|florida special|ecosystem", "eco ?reef", "chicken coop", "hexagon|disk",
+              "culvert|pipe", "boulder|limestone|rock|rubble|concrete|slab|bridge|piling|scrap|metal|steel|frame|debris",
+              "fish haven|flar|module|cube|dome|reef"),
+  kind    = c("vessel", "vessel", "vessel", "vessel", "vessel", "vessel", "vessel", "vessel",
+              "unit", "unit", "unit", "unit", "unit", "unit", "unit", "unit", "unit", "unit",
+              "pile", "pile", "unit"),
+  length_m = c(25, 30, 30, 15, 9.3, 12, 4.5, 15, NA, NA, NA, NA, NA, NA, NA, NA, NA, NA, NA, NA, NA),
+  beam_m   = c(7, 9, 8, 3, 3.6, 2.4, 1.8, 3, NA, NA, NA, NA, NA, NA, NA, NA, NA, NA, NA, NA, NA),
+  footprint_m2 = c(NA, NA, NA, NA, NA, NA, NA, NA, 58, 2.5, 9, 2.5, 2.3, 9.3, 7.4, 2, 2.9, 4, NA, NA, 6),
+  height_m = c(6, 4, 6, 4.3, 3.3, 2.6, 1.5, 3, 7.6, 2.4, 3, 1.3, 1.5, 3, 2.7, 1.5, 1.2, 3, 2, 3, 3),
+  bulk_t_m3 = c(rep(NA, 18), 1.0, 1.6, NA),
+  stringsAsFactors = FALSE)
+
+# Side surface (m2) of each structure; material/name and description are free text, relief and depth
+# in metres, tons as recorded (NA where unknown)
+ls_structure_side_m2 <- function(material, description = "", relief_m = NA, depth_m = NA, tons = NA) {
+  n <- length(material)
+  description <- rep_len(as.character(description), n); relief_m <- rep_len(relief_m, n)
+  depth_m <- rep_len(depth_m, n); tons <- rep_len(tons, n)
+  T <- ls_structure_types
+  txt <- tolower(paste(material, description))
+  # The type comes from the material; the description is used only when the material matches nothing
+  # (descriptions mention barges and boats that only carried the material)
+  first <- function(x) { m <- which(vapply(T$pattern, grepl, logical(1), x = x, perl = TRUE)); if (length(m)) m[1] else NA_integer_ }
+  k <- vapply(seq_len(n), function(i) {
+    m <- first(tolower(material[i])); if (is.na(m)) m <- first(tolower(description[i])); if (is.na(m)) nrow(T) else m }, integer(1))
+  # number of units: "(6)" in the material, "-2" after the name, "cluster of 3"
+  num1 <- function(re, x) { m <- regmatches(x, regexpr(re, x, perl = TRUE)); v <- suppressWarnings(as.numeric(gsub("[^0-9]", "", m))); if (length(v) && is.finite(v)) v else NA_real_ }
+  units <- vapply(tolower(material), function(x) {
+    v <- num1("\\((\\d+)\\)\\s*$", x); if (!is.finite(v)) v <- num1("cluster of (\\d+)", x)
+    if (!is.finite(v)) v <- num1("-(\\d+)\\s*$", x)
+    if (is.finite(v) && v > 0) v else 1 }, numeric(1))
+  h <- ifelse(is.finite(relief_m) & relief_m > 0, relief_m, T$height_m[k])
+  h <- ifelse(is.finite(depth_m) & depth_m > 0, pmin(h, depth_m), h)
+  perim <- numeric(n)
+  for (i in seq_len(n)) {
+    r <- T[k[i], ]
+    if (r$kind == "vessel") {
+      lw <- regmatches(txt[i], regexec("(\\d+(?:\\.\\d+)?) ?(?:'|ft|feet)? ?x ?(\\d+(?:\\.\\d+)?)", txt[i], perl = TRUE))[[1]]
+      L <- r$length_m; W <- r$beam_m
+      if (length(lw) == 3) { L <- as.numeric(lw[2]) * 0.3048; W <- as.numeric(lw[3]) * 0.3048 } else {
+        l1 <- regmatches(txt[i], regexec("(\\d+(?:\\.\\d+)?) ?(?:'|ft|feet)", txt[i], perl = TRUE))[[1]]
+        if (length(l1) == 2 && as.numeric(l1[2]) >= 20) { L <- as.numeric(l1[2]) * 0.3048; W <- L / 4 }
+      }
+      perim[i] <- 2 * (L + W)
+    } else if (r$kind == "pile") {
+      t <- tons[i]
+      if (!is.finite(t) || t <= 0) t <- num1("(\\d+) ?tons?", txt[i])
+      area <- if (is.finite(t) && t > 0) t / (r$bulk_t_m3 * max(h[i], 0.5)) else 100
+      perim[i] <- 4 * sqrt(area); units[i] <- 1
+    } else {
+      perim[i] <- 4 * sqrt(r$footprint_m2)
+    }
+  }
+  side <- units * perim * h
+  side[!is.finite(side) | side < 0] <- 0
+  side
 }
 
 # Baseline reef cover (fn.generate_baseline_map in structure_optimization.R): each reef covers a halo
@@ -546,12 +641,13 @@ ls_read_reef_csv <- function(csv) {
 ls_baseline_cache <- new.env()
 # Share of each cell covered by halos of `halo_m` around structures at lon/lat (10 m sub-grid);
 # returned bottom row first, as a matrix [row from bottom, column]
-ls_halo_cover <- function(lon, lat, template, halo_m = 500, sub = 10) {
+ls_halo_cover <- function(lon, lat, template, halo_m = 500, sub = 10, side_m2 = NULL) {
   nr <- nrow(template); nc <- ncol(template)
   x0 <- xmin(template); y0 <- ymin(template); cs <- res(template)[1]
   cx <- floor((lon - x0) / cs); cy <- floor((lat - y0) / cs)            # cy counts rows from the bottom
   ok <- !is.na(cx) & !is.na(cy) & cx >= 0 & cx < nc & cy >= 0 & cy < nr
   lon <- lon[ok]; lat <- lat[ok]; cx <- cx[ok]; cy <- cy[ok]
+  side_m2 <- if (is.null(side_m2)) rep(0, length(lon)) else rep_len(side_m2, length(ok))[ok]
   cov <- matrix(0, nr, nc)                                             # [cy + 1, cx + 1], bottom row first
   for (k in unique(cy * nc + cx)) {
     j <- which(cy * nc + cx == k); y <- cy[j[1]]; x <- cx[j[1]]
@@ -579,7 +675,16 @@ ls_halo_cover <- function(lon, lat, template, halo_m = 500, sub = 10) {
     }
     cov[y + 1, x + 1] <- sum(hit) / (gw * gh)
   }
+  # Vertical side surface of the structures in each cell adds habitat beyond the planimetric halos
+  if (any(side_m2 > 0)) for (k in unique(cy * nc + cx)) {
+    j <- which(cy * nc + cx == k); y <- cy[j[1]]; x <- cx[j[1]]
+    lat_rad <- (y0 + y * cs) * pi / 180
+    m_lat <- 111132.954 - 559.822 * cos(2 * lat_rad) + 1.175 * cos(4 * lat_rad)
+    m_lon <- 111412.84 * cos(lat_rad) - 93.5 * cos(3 * lat_rad)
+    cov[y + 1, x + 1] <- 1 - (1 - cov[y + 1, x + 1]) * exp(-sum(side_m2[j]) / (cs * m_lon * cs * m_lat))
+  }
   attr(cov, "n_points") <- length(lon)
+  attr(cov, "side_m2") <- sum(side_m2)
   cov
 }
 
@@ -587,7 +692,7 @@ ls_halo_cover <- function(lon, lat, template, halo_m = 500, sub = 10) {
 # positions that cannot be published; see R/build_supplementary_reef_cover.R). Without it those
 # columns get the mean cover of the CSV cells wherever fill_map has reef.
 ls_reef_baseline <- function(csv, template, halo_m = 500, fill_map = NA, fill_cols = 19, excl_file = NA, zone_map = NA) {
-  key <- paste(csv, file.mtime(csv), halo_m, fill_map, if (!is.na(fill_map)) file.mtime(fill_map),
+  key <- paste("v2-sides", csv, file.mtime(csv), halo_m, fill_map, if (!is.na(fill_map)) file.mtime(fill_map),
                fill_cols, excl_file, if (!is.na(excl_file)) file.mtime(excl_file),
                zone_map, if (!is.na(zone_map)) file.mtime(zone_map),
                paste(as.vector(ext(template)), collapse = ","), nrow(template), ncol(template))
@@ -595,7 +700,8 @@ ls_reef_baseline <- function(csv, template, halo_m = 500, fill_map = NA, fill_co
 
   pts  <- ls_read_reef_csv(csv)
   nr <- nrow(template); nc <- ncol(template)
-  cov <- ls_halo_cover(pts$lon, pts$lat, template, halo_m)
+  side <- ls_structure_side_m2(pts$material, pts$description, pts$relief_m, pts$depth_m, pts$tons)
+  cov <- ls_halo_cover(pts$lon, pts$lat, template, halo_m, side_m2 = side)
   n_reefs <- attr(cov, "n_points")
   vals <- as.vector(t(cov[nr:1, , drop = FALSE]))                     # to template cell order (top row first)
 
@@ -731,7 +837,7 @@ ls_usable_relief <- function(depth_m, I) {
 }
 
 ls_unit_cost <- function(depth_m, I) {
-  ls_num(I$unit_cost, 2500) * (1 + ls_num(I$depth_cost_factor, 0) * (depth_m / ls_num(I$ref_depth_m, 30)))
+  ls_num(I$unit_cost, 4500) * (1 + ls_num(I$depth_cost_factor, 0) * (depth_m / ls_num(I$ref_depth_m, 30)))
 }
 
 # Per-cell metrics for n modules: the halo grows with the number of reef neighbours, and
@@ -744,7 +850,10 @@ ls_reef_metrics <- function(depth_m, n_units, cell_area_m2, cell_idx, reef_mask,
   r0 <- sqrt(ls_num(I$unit_footprint_m2, 6) / pi)
   n_contig <- vapply(cell_idx, function(i) sum(reef_mask[neighbors[[i]]] > 0, na.rm = TRUE), numeric(1))
   halo_R   <- ifelse(rel$feasible, ls_num(I$halo_base_m, 500) * (1 + n_contig), 0)
-  unit_fraction <- pi * (r0 + halo_R)^2 / cell_area_m2
+  # Habitat area of one module: footprint + halo (planimetric) plus its vertical side surface
+  # (perimeter of a square footprint x usable height), which fish and encrusting fauna use as well
+  side_m2 <- 4 * sqrt(ls_num(I$unit_footprint_m2, 6)) * rel$usable_height_m
+  unit_fraction <- (pi * (r0 + halo_R)^2 + side_m2) / cell_area_m2
   unit_fraction[!rel$feasible] <- 0
   data.frame(n_units = n_units, usable_height_m = rel$usable_height_m, relative_relief = rel$relative_relief,
              halo_radius_m = halo_R, n_contig = n_contig,
@@ -1389,6 +1498,10 @@ ls_evaluate_objectives <- function(run_dir, objectives, last_n = 5, econ = ls_de
         val <- total * area_km2
       } else if (obj$type == "biodiversity") {
         val <- mean(apply(num, 1, shannon)[rows], na.rm = TRUE)
+      } else if (obj$type == "evenness") {          # Pielou J' = H' / ln(number of groups present)
+        val <- mean(apply(num, 1, function(r) { n <- sum(!is.na(r) & r > 0); if (n > 1) shannon(r) / log(n) else 0 })[rows], na.rm = TRUE)
+      } else if (obj$type == "simpson") {           # Simpson diversity 1 - sum(p^2)
+        val <- mean(apply(num, 1, function(r) { p <- r[!is.na(r) & r > 0]; if (!length(p)) 0 else 1 - sum((p / sum(p))^2) })[rows], na.rm = TRUE)
       }
     }
     if (!is.finite(val)) val <- NA_real_
@@ -1426,7 +1539,7 @@ ls_strip_scores <- function(df) {
 # As structure_optimization.R: each objective's change relative to the status quo, times its weight
 # (sign flipped for "min"), summed into the composite score; the Pareto front uses the objectives
 # with weight > 0. Absolute gains are converted to pounds (whole model area) and dollars.
-ls_score <- function(df, objectives, area_km2 = 1, econ = ls_default_econ(), roi_objective = "RS_Catch",
+ls_score <- function(df, objectives, area_km2 = 1, econ = ls_default_econ(), roi_objective = "Fed_Catch",
                      revenue_objective = "Total_Revenue") {
   # A probe run read the wrong maps; sensitivity runs have a status quo of their own (group_changes.csv)
   ok <- df$finished %in% TRUE & !df$kind %in% c("probe", "sensitivity", "sensitivity_baseline")
@@ -1539,7 +1652,8 @@ ls_new_session <- function(cfg, repo_root) {
   if (!isTRUE(cfg$search$dry_run)) ls_save_settings(repo_root, cfg)
 
   S$total_runs <- if (identical(cfg$strategy$type, "structure")) 1 + length(ls_structure_plan(cfg$structure)) else
-    round(ls_num(cfg$search$iterations, 100)) + 1                   # + the status quo run
+    round(ls_num(cfg$search$iterations, 100)) + 1 +                 # + the status quo run
+      (isTRUE(cfg$search$include_structure) && !is.null(cfg$structure))   # + the structure run
   S$i       <- 0
   S$results <- NULL
   S$cands   <- list()
@@ -1605,7 +1719,7 @@ ls_elite <- function(S) {
 ls_pick_parent <- function(S) {
   df <- S$results
   if (is.null(df)) return(NULL)
-  front <- which(df$Pareto %in% TRUE)
+  front <- which(df$Pareto %in% TRUE & df$kind != "structure")   # a specific structure is not a module layout
   if (!length(front)) return(NULL)
   spent <- front[df$total_cost[front] > 0]
   pool <- if (length(spent)) spent else front
@@ -1616,7 +1730,7 @@ ls_pick_parent <- function(S) {
 ls_rescore <- function(S, df) {
   cfg <- S$cfg
   ls_score(ls_strip_scores(df), cfg$objectives, S$P$total_area_km2, cfg$econ,
-           cfg$search$roi_objective %||% "RS_Catch", cfg$search$revenue_objective %||% "Total_Revenue")
+           cfg$search$roi_objective %||% "Fed_Catch", cfg$search$revenue_objective %||% "Total_Revenue")
 }
 
 # Row-bind results whose objective columns differ (objectives added or removed mid-session)
@@ -1674,6 +1788,22 @@ ls_next_job <- function(S) {
   # Run 1 is the status quo; it is repeated if Ecospace turned out to read maps elsewhere (see ls_check_run)
   redo <- isTRUE(S$redo_status_quo)
   S$redo_status_quo <- FALSE
+  # Right after the status quo: the specific structure (e.g. the SS United States) as a reference
+  # among the module scenarios
+  if (idx > 1 && !redo && !isTRUE(S$structure_done) && isTRUE(cfg$search$include_structure) &&
+      !is.null(cfg$structure) && !identical(cfg$strategy$type, "structure")) {
+    S$structure_done <- TRUE
+    sp <- cfg$structure
+    cand <- tryCatch(ls_structure_candidate(S$P, sp, sp$halo %||% "fixed", sp$halo_m), error = function(e) {
+      ls_log(S, paste("Structure run skipped:", conditionMessage(e))); NULL })
+    if (!is.null(cand)) {
+      cand$kind <- "structure"
+      run_name <- sprintf("Run_%04d_%s", idx, gsub("[^A-Za-z0-9]+", "_", sp$name %||% "Structure"))
+      S$cands[[run_name]] <- cand
+      return(list(idx = idx, run = run_name, kind = "structure", cand = cand,
+                  run_dir = file.path(S$session_dir, run_name), started = Sys.time()))
+    }
+  }
   kind <- if (idx == 1 || redo) "baseline_none" else {
     n_done <- sum(S$results$kind %in% c("random", "evolutionary"))
     if (cfg$search$algorithm == "evolutionary" && n_done >= ls_num(cfg$search$warmup, 0) && !is.null(ls_pick_parent(S))) "evolutionary" else "random"
@@ -1958,7 +2088,7 @@ ls_check_run <- function(S, job, obj) {
   }
   sq <- S$results[S$results$kind == "baseline_none" & S$results$finished %in% TRUE & S$results$run != job$run, , drop = FALSE]
   changed <- length(job$cand$install) + length(job$cand$decom) > 0
-  if (job$kind %in% c("random", "evolutionary") && changed && nrow(sq)) {
+  if (job$kind %in% c("random", "evolutionary", "structure") && changed && nrow(sq)) {
     same <- vapply(names(obj), function(n) isTRUE(all.equal(as.numeric(obj[[n]]), as.numeric(sq[[n]][1]), tolerance = 0)), logical(1))
     if (all(same)) {
       ls_alert(S, sprintf("%s changed %d cells but every outcome is identical to the status quo; Ecospace may not be reading the new maps.",

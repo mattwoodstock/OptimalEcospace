@@ -192,6 +192,11 @@ ui <- page_navbar(
             "Add a specific structure (e.g. a scuttled ship)" = "structure")),
           conditionalPanel("input.strategy_type == 'mixed'",
             checkboxInput("shared_budget", "Shared budget (removals are paid from the installation budget)", FALSE)),
+          conditionalPanel("input.strategy_type != 'structure'",
+            checkboxInput("include_structure", "Run the SS United States (500 m halo) after the status quo, then the module scenarios",
+                          isTRUE(defaults$search$include_structure)),
+            helpText("Uses the structure set under 'Add a specific structure' (preset: SS United States). It is scored like",
+                     "any scenario, so it can be compared with module layouts of the same cost.")),
           conditionalPanel("input.strategy_type == 'structure'",
             helpText("Runs the status quo and the model with one structure added at a known position, treated as a",
                      "single unit with its own footprint and relief. The number of scenarios is set automatically."),
@@ -688,6 +693,7 @@ server <- function(input, output, session) {
       ),
       search = list(
         iterations = nv("iterations", defaults$search$iterations), algorithm = input$algorithm, warmup = nv("warmup", defaults$search$warmup),
+        include_structure = isTRUE(input$include_structure),
         mutation_min = input$mutation[1] %||% defaults$search$mutation_min, mutation_max = input$mutation[2] %||% defaults$search$mutation_max,
         seed = input$seed, dry_run = input$dry_run,
         eval_last_n = nv("eval_last_n", defaults$search$eval_last_n), roi_objective = input$roi_objective %||% defaults$search$roi_objective,
@@ -748,7 +754,7 @@ server <- function(input, output, session) {
     sliders <- c(inst_avoid_thr = I$avoid_threshold, dec_removal_fraction = D$removal_fraction, inst_budget_skew = I$budget_skew)
     for (id in names(sliders)) updateSliderInput(session, id, value = ls_num(sliders[[id]]))
     updateSliderInput(session, "mutation", value = c(ls_num(Se$mutation_min, 0.1), ls_num(Se$mutation_max, 0.4)))
-    checks <- c(use_spinup = M$use_spinup, shared_budget = cfg$strategy$shared_budget,
+    checks <- c(use_spinup = M$use_spinup, shared_budget = cfg$strategy$shared_budget, include_structure = Se$include_structure,
                 inst_connect = I$enforce_connectivity, inst_use_excl = I$use_exclusions,
                 dry_run = Se$dry_run)
     for (id in names(checks)) updateCheckboxInput(session, id, value = isTRUE(checks[[id]]))
@@ -993,7 +999,7 @@ server <- function(input, output, session) {
     req(df, any(is.finite(df$Composite_Score)))
     par(mar = c(4, 4, 1, 1))
     cols <- c(probe = "#b5b5b5", baseline_none = "#6b6b6b", random = "#2a78d6", evolutionary = "#eb6834",
-              sensitivity_baseline = "#c5b0d5", sensitivity = "#9467bd")
+              sensitivity_baseline = "#c5b0d5", sensitivity = "#9467bd", structure = "#2ca02c")
     plot(df$iteration, df$Composite_Score, pch = 19, col = cols[df$kind], xlab = "Run", ylab = "Composite score")
     abline(h = 0, col = "gray50", lty = 2)   # status quo level
     sc <- df$Composite_Score; sc[is.na(sc)] <- -Inf
@@ -1111,7 +1117,7 @@ server <- function(input, output, session) {
     pct_cols <- paste0(obj$name, "_vs_status_quo_pct")
     shiny::validate(shiny::need(any(df$kind == "baseline_none" & df$finished %in% TRUE),
                   "Waiting for the status quo run to finish."))
-    top <- df[df$kind %in% c("random", "evolutionary") & is.finite(df$Composite_Score), ]
+    top <- df[df$kind %in% c("random", "evolutionary", "structure") & is.finite(df$Composite_Score), ]
     top <- head(top[order(-top$Composite_Score), ], input$top_n)
     req(nrow(top))
     k <- nrow(obj)
